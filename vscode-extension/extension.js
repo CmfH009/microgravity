@@ -7,7 +7,7 @@ function activate(context) {
     if (!term) {
       term = vscode.window.createTerminal({
         name: name,
-        cwd: "A:\\projects"
+        cwd: "C:\\AgyHut\\projects"
       });
     }
     term.show();

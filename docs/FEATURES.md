@@ -171,7 +171,7 @@ Working notes for the feature push. Keep clear of `docs/FUTURE_ROADMAP.md`
 
 ## Verification commands
 - Go: `go build ./... && go vet ./... && go test ./... -count=1` in repo root.
-- Cockpit: `python -m pytest` (A:\system\cockpit), battlestation probe
+- Cockpit: `python -m pytest` (C:\AgyHut\system\cockpit), battlestation probe
   `_diag_battlestation.py` (Playwright, 48 checks, 0 page errors).
 - Live wiring: `mg budget`, `mg doctor`, then through the cockpit:
   `POST /api/microgravity/exec {"cmd_args":["doctor"]}`.
