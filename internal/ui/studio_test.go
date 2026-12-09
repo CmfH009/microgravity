@@ -199,3 +199,14 @@ func TestMinimalistStudioThemeAndZeroEmojiComponents(t *testing.T) {
 	assertNoStudioEmoji(t, "PrintToolTitle", PrintToolTitle("read_file"))
 	assertNoStudioEmoji(t, "PrintError", PrintError(errors.New("boom")))
 }
+
+func TestExtractCodeBlocks(t *testing.T) {
+	raw := "<think>\n```sh\necho secret_thought\n```\n</think>\nFirst block:\n```go\npackage main\nfunc main() {}\n```\nSecond block:\n```python\nprint('ok')\n```\n"
+	blocks := ExtractCodeBlocks(raw)
+	require.Len(t, blocks, 2)
+	assert.Equal(t, "go", blocks[0].Language)
+	assert.Equal(t, "package main\nfunc main() {}", blocks[0].Code)
+	assert.Equal(t, "python", blocks[1].Language)
+	assert.Equal(t, "print('ok')", blocks[1].Code)
+}
+

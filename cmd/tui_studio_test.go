@@ -2,6 +2,8 @@ package cmd
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -11,6 +13,7 @@ import (
 	"github.com/CmfH009/microgravity/internal/engine"
 	"github.com/CmfH009/microgravity/internal/executor"
 	"github.com/CmfH009/microgravity/internal/router"
+	"github.com/CmfH009/microgravity/internal/sessions"
 	"github.com/CmfH009/microgravity/internal/ui"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
@@ -620,4 +623,92 @@ func TestTUI_WelcomeAltStarterAndComposerSoftWrap(t *testing.T) {
 	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("1"), Alt: true})
 	assert.Equal(t, studioWelcomeStarters[0], m.input)
 }
+
+func TestTUI_SessionPickerModalFilterSwitchAndCreate(t *testing.T) {
+	isolateCmdTestEnv(t)
+	sess := newTestTUISession(t, "")
+	m := newModel(sess, context.Background())
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 28})
+
+	now := time.Now()
+	m.listSessionsFn = func() ([]sessions.SessionInfo, error) {
+		return []sessions.SessionInfo{
+			{Name: "default", Size: 512, ModTime: now.Add(-2 * time.Hour), Snippet: "User: hello"},
+			{Name: "orbit-audit", Size: 2048, ModTime: now.Add(-5 * time.Minute), Snippet: "User: audit security"},
+		}, nil
+	}
+
+	// 1. Open via /sessions slash command
+	m.handleInput("/sessions")
+	assert.True(t, m.showSessionPicker, "/sessions must open interactive session picker")
+	v := m.View()
+	assertTUINoEmoji(t, "session-picker", v)
+	assert.Contains(t, v, "SESSIONS")
+	assert.Contains(t, v, "orbit-audit")
+
+	// 2. Filter to "orbit" and press Enter to switch
+	for _, r := range "orbit" {
+		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	assert.False(t, m.showSessionPicker)
+	assert.Equal(t, "orbit-audit", sess.Config.SessionName)
+
+	// 3. Open via Ctrl+S, type a brand-new session name, press Enter to create & switch
+	m.Update(tea.KeyMsg{Type: tea.KeyCtrlS})
+	assert.True(t, m.showSessionPicker, "Ctrl+S must open session picker")
+	for _, r := range "sprint-42" {
+		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	vCreate := m.View()
+	assert.Contains(t, vCreate, "sprint-42")
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	assert.False(t, m.showSessionPicker)
+	assert.Equal(t, "sprint-42", sess.Config.SessionName)
+}
+
+func TestTUI_SlashCopyCodeAndExportMarkdown(t *testing.T) {
+	tmp := isolateCmdTestEnv(t)
+	sess := newTestTUISession(t, tmp)
+	m := newModel(sess, context.Background())
+
+	var copied string
+	m.copyClipboardFn = func(text string) error {
+		copied = text
+		return nil
+	}
+
+	m.messages = append(m.messages,
+		uiRenderable{role: engine.RoleUser, content: "Write two snippets"},
+		uiRenderable{
+			role:    engine.RoleAssistant,
+			content: "<think>```sh\nignored\n```</think>\nHere:\n```go\nfmt.Println(1)\n```\nAnd:\n```python\nprint(2)\n```",
+		},
+	)
+
+	// /copy code -> copies last fenced code block
+	m.handleInput("/copy code")
+	assert.Nil(t, m.err)
+	assert.Equal(t, "print(2)", copied)
+
+	// /copy 1 -> copies 1st fenced code block
+	m.handleInput("/copy 1")
+	assert.Nil(t, m.err)
+	assert.Equal(t, "fmt.Println(1)", copied)
+
+	// /export <path> -> exports clean markdown transcript (strips <think> by default)
+	exportPath := filepath.Join(tmp, "transcript.md")
+	m.handleInput("/export " + exportPath)
+	assert.Nil(t, m.err)
+
+	data, err := os.ReadFile(exportPath)
+	require.NoError(t, err)
+	md := string(data)
+	assert.Contains(t, md, "# Microgravity Transcript")
+	assert.Contains(t, md, "Write two snippets")
+	assert.Contains(t, md, "fmt.Println(1)")
+	assert.NotContains(t, md, "ignored", "default /export must strip <think> blocks")
+}
+
+
 

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -25,6 +26,7 @@ import (
 	"github.com/CmfH009/microgravity/internal/ollama"
 	"github.com/CmfH009/microgravity/internal/pruner"
 	"github.com/CmfH009/microgravity/internal/router"
+	"github.com/CmfH009/microgravity/internal/sessions"
 	"github.com/CmfH009/microgravity/internal/slash"
 	"github.com/CmfH009/microgravity/internal/subagent"
 	"github.com/CmfH009/microgravity/internal/ui"
@@ -106,6 +108,7 @@ var tuiSpinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦",
 var preferredSlashOrder = []string{
 	"/model",
 	"/copy",
+	"/export",
 	"/theme",
 	"/local",
 	"/help",
@@ -272,6 +275,11 @@ type model struct {
 	showModelPicker      bool
 	modelFilter          string
 	modelCursor          int
+	showSessionPicker    bool
+	sessionList          []sessions.SessionInfo
+	sessionFilter        string
+	sessionCursor        int
+	listSessionsFn       func() ([]sessions.SessionInfo, error)
 	showThemePicker      bool
 	themeCursor          int
 	showRewindPicker     bool
@@ -308,6 +316,7 @@ func newModel(sess *engine.Session, ctx context.Context) *model {
 		activeTheme:      ui.ActiveThemeName(),
 		nowFn:            time.Now,
 		copyClipboardFn:  copyToSystemClipboard,
+		listSessionsFn:   func() ([]sessions.SessionInfo, error) { return sessions.NewManager().ListSessions() },
 		alwaysAllowTools: make(map[string]bool),
 		slashHandler:     newSlashHandler(sess, nil, true),
 		discoverModelsFn: func(dctx context.Context) router.LocalDiscovery {
@@ -386,6 +395,7 @@ func (m *model) refreshLocalModelsCmd() tea.Cmd {
 
 func (m *model) openModelPicker() (tea.Model, tea.Cmd) {
 	m.showModelPicker = true
+	m.showSessionPicker = false
 	m.modelFilter = ""
 	m.modelCursor = 0
 	activeID := m.activeModelName()
@@ -396,6 +406,191 @@ func (m *model) openModelPicker() (tea.Model, tea.Cmd) {
 		}
 	}
 	return m, m.refreshLocalModelsCmd()
+}
+
+func (m *model) activeSessionName() string {
+	if m.sess != nil && strings.TrimSpace(m.sess.Config.SessionName) != "" {
+		return m.sess.Config.SessionName
+	}
+	return "default"
+}
+
+func (m *model) openSessionPicker() (tea.Model, tea.Cmd) {
+	m.showSessionPicker = true
+	m.showModelPicker = false
+	m.sessionFilter = ""
+	m.sessionCursor = 0
+
+	var list []sessions.SessionInfo
+	if m.listSessionsFn != nil {
+		if loaded, err := m.listSessionsFn(); err == nil {
+			list = loaded
+		}
+	}
+	active := m.activeSessionName()
+	foundActive := false
+	for _, s := range list {
+		if strings.EqualFold(s.Name, active) {
+			foundActive = true
+			break
+		}
+	}
+	if !foundActive {
+		list = append(list, sessions.SessionInfo{
+			Name:    active,
+			ModTime: m.now(),
+		})
+	}
+	sort.SliceStable(list, func(i, j int) bool {
+		if !list[i].ModTime.Equal(list[j].ModTime) {
+			return list[i].ModTime.After(list[j].ModTime)
+		}
+		return list[i].Name < list[j].Name
+	})
+	m.sessionList = list
+	for i, s := range m.sessionList {
+		if strings.EqualFold(s.Name, active) {
+			m.sessionCursor = i
+			break
+		}
+	}
+	return m, nil
+}
+
+func (m *model) filteredSessions() []sessions.SessionInfo {
+	q := strings.ToLower(strings.TrimSpace(m.sessionFilter))
+	if q == "" {
+		return m.sessionList
+	}
+	out := make([]sessions.SessionInfo, 0, len(m.sessionList))
+	for _, s := range m.sessionList {
+		hay := strings.ToLower(s.Name + " " + s.Snippet)
+		if strings.Contains(hay, q) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func sanitizeSessionNameInput(raw string) string {
+	clean := strings.TrimSpace(raw)
+	clean = strings.ReplaceAll(clean, " ", "-")
+	clean = strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			return r
+		}
+		return -1
+	}, clean)
+	return clean
+}
+
+func (m *model) applySelectedSession() (tea.Model, tea.Cmd) {
+	filtered := m.filteredSessions()
+	rawFilter := strings.TrimSpace(m.sessionFilter)
+	m.showSessionPicker = false
+	m.sessionFilter = ""
+
+	target := ""
+	if len(filtered) > 0 {
+		idx := clampInt(m.sessionCursor, 0, len(filtered)-1)
+		target = filtered[idx].Name
+	} else if sanitized := sanitizeSessionNameInput(rawFilter); sanitized != "" {
+		target = sanitized
+	}
+	if target == "" {
+		return m, nil
+	}
+
+	if m.sess != nil {
+		if err := m.slash().Sess.SwitchSession(target); err != nil {
+			m.err = err
+			return m, nil
+		}
+		m.messages = make([]uiRenderable, 0)
+		sessMsgs := m.sess.GetMessages()
+		for _, msg := range sessMsgs {
+			m.messages = append(m.messages, messageToRenderable(msg))
+		}
+		m.turnStartMsgIdx = len(sessMsgs)
+	}
+	m.err = nil
+	m.statusNotice = fmt.Sprintf("Switched to session %s", target)
+	m.scrollOffset = 0
+	m.autoScroll = true
+	m.syncScroll()
+	return m, nil
+}
+
+func (m *model) renderSessionPicker(width, height int) string {
+	boxW := minInt(maxInt(52, width-4), 92)
+	innerW := maxInt(36, boxW-6)
+
+	all := m.sessionList
+	filtered := m.filteredSessions()
+	active := m.activeSessionName()
+
+	var sb strings.Builder
+	title := lipStyle(ui.RolePrimary).Bold(true).Render("◆ SESSIONS")
+	countBadge := lipStyle(ui.RoleTextMuted).Render(fmt.Sprintf("(%d/%d)", len(filtered), len(all)))
+	sb.WriteString(title + "  " + countBadge + "\n")
+
+	filterDisplay := lipStyle(ui.RoleText).Render(m.sessionFilter) + lipgloss.NewStyle().Reverse(true).Render(" ")
+	if m.sessionFilter == "" {
+		filterDisplay = lipgloss.NewStyle().Reverse(true).Render(" ") + lipStyle(ui.RoleTextMuted).Render("filter sessions or type a new name to create...")
+	}
+	sb.WriteString(lipStyle(ui.RolePrimary).Bold(true).Render("› ") + filterDisplay + "\n")
+	sb.WriteString(lipStyle(ui.RoleSeparator).Render(strings.Repeat("─", innerW)) + "\n")
+
+	if len(filtered) == 0 {
+		if newName := sanitizeSessionNameInput(m.sessionFilter); newName != "" {
+			sb.WriteString(lipStyle(ui.RolePrimary).Bold(true).Render("› + ") +
+				lipStyle(ui.RoleText).Bold(true).Render("Create & switch to "+newName) + "\n")
+		} else {
+			sb.WriteString(lipStyle(ui.RoleTextMuted).Render("No matching sessions. Type a name to create one.") + "\n")
+		}
+	} else {
+		maxVisible := maxInt(4, minInt(12, height-9))
+		cursor := clampInt(m.sessionCursor, 0, len(filtered)-1)
+		start := 0
+		if cursor >= maxVisible {
+			start = cursor - maxVisible + 1
+		}
+		end := minInt(len(filtered), start+maxVisible)
+
+		for i := start; i < end; i++ {
+			s := filtered[i]
+			prefix := "  "
+			nameStyle := lipStyle(ui.RoleText)
+			if i == cursor {
+				prefix = lipStyle(ui.RolePrimary).Bold(true).Render("› ")
+				nameStyle = lipStyle(ui.RolePrimary).Bold(true)
+			}
+			activeMark := "  "
+			if strings.EqualFold(s.Name, active) {
+				activeMark = lipStyle(ui.RoleSuccess).Bold(true).Render("● ")
+			}
+			meta := ""
+			if s.Size > 0 {
+				meta = fmt.Sprintf("  %.1f KB", float64(s.Size)/1024.0)
+			}
+			snippet := ""
+			if s.Snippet != "" {
+				snippet = "  " + truncateRunes(s.Snippet, maxInt(12, innerW-len(s.Name)-len(meta)-12))
+			}
+			sb.WriteString(prefix + activeMark + nameStyle.Render(truncateRunes(s.Name, 28)) +
+				lipStyle(ui.RoleTextMuted).Render(meta+snippet) + "\n")
+		}
+	}
+
+	sb.WriteString(lipStyle(ui.RoleSeparator).Render(strings.Repeat("─", innerW)) + "\n")
+	sb.WriteString(lipStyle(ui.RoleTextMuted).Render("↑/↓ select · Enter switch/create · Esc close"))
+
+	return lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(ui.RoleColor(ui.RolePrimary)).
+		Padding(1, 2).
+		Width(boxW).
+		Render(sb.String())
 }
 
 func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -681,6 +876,46 @@ func (m *model) updateKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 	}
 
+	// 2b. Interactive Ctrl+S / /sessions switcher overlay.
+	if m.showSessionPicker {
+		filtered := m.filteredSessions()
+		switch key {
+		case "esc":
+			m.showSessionPicker = false
+			m.sessionFilter = ""
+			return m, nil
+		case "up", "ctrl+p":
+			if m.sessionCursor > 0 {
+				m.sessionCursor--
+			}
+			return m, nil
+		case "down", "ctrl+n":
+			if m.sessionCursor < len(filtered)-1 {
+				m.sessionCursor++
+			}
+			return m, nil
+		case "backspace":
+			runes := []rune(m.sessionFilter)
+			if len(runes) > 0 {
+				m.sessionFilter = string(runes[:len(runes)-1])
+				m.sessionCursor = 0
+			}
+			return m, nil
+		case "ctrl+u":
+			m.sessionFilter = ""
+			m.sessionCursor = 0
+			return m, nil
+		case "enter":
+			return m.applySelectedSession()
+		default:
+			if len(msg.Runes) > 0 {
+				m.sessionFilter += string(msg.Runes)
+				m.sessionCursor = 0
+			}
+			return m, nil
+		}
+	}
+
 	// 3. Interactive rewind checkpoint picker overlay.
 	if m.showRewindPicker {
 		switch key {
@@ -761,6 +996,8 @@ func (m *model) updateKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch key {
 	case "ctrl+m", "alt+m", "f2":
 		return m.openModelPicker()
+	case "ctrl+s":
+		return m.openSessionPicker()
 	case "ctrl+t":
 		m.thinkingExpanded = !m.thinkingExpanded
 		m.syncScroll()
@@ -1036,7 +1273,7 @@ func (m *model) slashMenuActive() bool {
 	if m.status != engine.StateIdle || m.slashDismissed || m.historyIdx != -1 {
 		return false
 	}
-	if m.pendingApproval != nil || m.showModelPicker || m.showRewindPicker || m.showThemePicker || m.showHelp {
+	if m.pendingApproval != nil || m.showModelPicker || m.showSessionPicker || m.showRewindPicker || m.showThemePicker || m.showHelp {
 		return false
 	}
 	if !strings.HasPrefix(m.input, "/") || strings.Contains(m.input, "\n") || strings.Contains(m.input, " ") {
@@ -1234,11 +1471,18 @@ func (m *model) handleInput(text string) (tea.Model, tea.Cmd) {
 			return m, nil
 
 		case slash.ActionCopy:
-			m.copyLastAssistantResponse()
+			m.copyLastAssistantResponse(res.ActionArg)
+			return m, nil
+
+		case slash.ActionExport:
+			m.exportTranscript(res.ActionArg)
 			return m, nil
 
 		case slash.ActionPickModel:
 			return m.openModelPicker()
+
+		case slash.ActionPickSession:
+			return m.openSessionPicker()
 
 		case slash.ActionOpenThemePicker:
 			m.showThemePicker = true
@@ -1398,7 +1642,7 @@ func (m *model) cancelActiveTurn() {
 	m.syncScroll()
 }
 
-func (m *model) copyLastAssistantResponse() {
+func (m *model) copyLastAssistantResponse(arg string) {
 	var raw string
 	for i := len(m.messages) - 1; i >= 0; i-- {
 		if m.messages[i].role == engine.RoleAssistant && strings.TrimSpace(m.messages[i].content) != "" {
@@ -1410,11 +1654,44 @@ func (m *model) copyLastAssistantResponse() {
 		m.err = fmt.Errorf("no assistant response to copy yet")
 		return
 	}
-	_, answer, _ := ui.SplitThinkingBlocks(raw)
-	payload := strings.TrimSpace(answer)
-	if payload == "" {
-		payload = strings.TrimSpace(raw)
+
+	mode := strings.ToLower(strings.TrimSpace(arg))
+	var payload string
+	var label string
+
+	if mode == "" {
+		_, answer, _ := ui.SplitThinkingBlocks(raw)
+		payload = strings.TrimSpace(answer)
+		if payload == "" {
+			payload = strings.TrimSpace(raw)
+		}
+		label = "last response"
+	} else {
+		blocks := ui.ExtractCodeBlocks(raw)
+		if len(blocks) == 0 {
+			m.err = fmt.Errorf("no fenced code blocks found in the last assistant response")
+			return
+		}
+		if mode == "code" || mode == "last" {
+			chosen := blocks[len(blocks)-1]
+			payload = chosen.Code
+			label = "last code block"
+			if chosen.Language != "" {
+				label = fmt.Sprintf("last %s code block", chosen.Language)
+			}
+		} else if idx, err := strconv.Atoi(mode); err == nil && idx >= 1 && idx <= len(blocks) {
+			chosen := blocks[idx-1]
+			payload = chosen.Code
+			label = fmt.Sprintf("code block #%d", idx)
+			if chosen.Language != "" {
+				label = fmt.Sprintf("%s code block #%d", chosen.Language, idx)
+			}
+		} else {
+			m.err = fmt.Errorf("invalid /copy argument %q (use /copy, /copy code, or /copy 1..%d)", arg, len(blocks))
+			return
+		}
 	}
+
 	copyFn := m.copyClipboardFn
 	if copyFn == nil {
 		copyFn = copyToSystemClipboard
@@ -1427,7 +1704,86 @@ func (m *model) copyLastAssistantResponse() {
 	m.messages = append(m.messages, uiRenderable{
 		role:    engine.RoleSystem,
 		name:    "Clipboard",
-		content: fmt.Sprintf("Copied last response (%d chars) to clipboard.", len([]rune(payload))),
+		content: fmt.Sprintf("Copied %s (%d chars) to clipboard.", label, len([]rune(payload))),
+		ts:      m.now(),
+	})
+	m.syncScroll()
+}
+
+func (m *model) exportTranscript(arg string) {
+	if len(m.messages) == 0 {
+		m.err = fmt.Errorf("nothing to export yet")
+		return
+	}
+
+	includeThinking := false
+	var pathParts []string
+	for _, tok := range strings.Fields(arg) {
+		if tok == "--thinking" || tok == "--include-thinking" {
+			includeThinking = true
+			continue
+		}
+		pathParts = append(pathParts, tok)
+	}
+
+	outPath := strings.TrimSpace(strings.Join(pathParts, " "))
+	if outPath == "" {
+		stamp := m.now().Format("20060102-150405")
+		outPath = filepath.Join(m.cwd(), fmt.Sprintf("microgravity-%s-%s.md", sanitizeSessionNameInput(m.activeSessionName()), stamp))
+	} else if !filepath.IsAbs(outPath) {
+		outPath = filepath.Join(m.cwd(), outPath)
+	}
+
+	if dir := filepath.Dir(outPath); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			m.err = fmt.Errorf("export mkdir failed: %w", err)
+			return
+		}
+	}
+
+	var sb strings.Builder
+	sb.WriteString("# Microgravity Transcript\n\n")
+	sb.WriteString(fmt.Sprintf("- **Session**: %s\n", m.activeSessionName()))
+	sb.WriteString(fmt.Sprintf("- **Model**: %s [%s]\n", m.displayModelName(), m.currentBackendTag()))
+	sb.WriteString(fmt.Sprintf("- **Exported**: %s\n\n---\n\n", m.now().Format(time.RFC3339)))
+
+	for _, msg := range m.messages {
+		switch msg.role {
+		case engine.RoleUser:
+			sb.WriteString("## User\n\n")
+			sb.WriteString(strings.TrimSpace(msg.content) + "\n\n")
+		case engine.RoleAssistant:
+			sb.WriteString("## Assistant\n\n")
+			thinking, answer, _ := ui.SplitThinkingBlocks(msg.content)
+			if includeThinking && strings.TrimSpace(thinking) != "" {
+				sb.WriteString("<details><summary>Reasoning</summary>\n\n")
+				sb.WriteString(strings.TrimSpace(thinking) + "\n\n</details>\n\n")
+			}
+			body := strings.TrimSpace(answer)
+			if body == "" && thinking == "" {
+				body = strings.TrimSpace(msg.content)
+			}
+			if body != "" {
+				sb.WriteString(body + "\n\n")
+			}
+		case engine.RoleTool:
+			status := "ok"
+			if !msg.success {
+				status = "error"
+			}
+			sb.WriteString(fmt.Sprintf("### Tool: %s (%s)\n\n```\n%s\n```\n\n", msg.name, status, strings.TrimSpace(msg.content)))
+		}
+	}
+
+	if err := os.WriteFile(outPath, []byte(sb.String()), 0644); err != nil {
+		m.err = fmt.Errorf("export write failed: %w", err)
+		return
+	}
+	m.err = nil
+	m.messages = append(m.messages, uiRenderable{
+		role:    engine.RoleSystem,
+		name:    "Export",
+		content: fmt.Sprintf("Exported transcript (%d messages) to %s", len(m.messages), outPath),
 		ts:      m.now(),
 	})
 	m.syncScroll()
@@ -1532,6 +1888,8 @@ func (m *model) View() string {
 		body = ui.RenderDiffApprovalModal(req.toolName, req.filePath, req.oldContent, req.newContent, totalW)
 	case m.showModelPicker:
 		body = m.renderModelPicker(totalW, vpH)
+	case m.showSessionPicker:
+		body = m.renderSessionPicker(totalW, vpH)
 	case m.showRewindPicker:
 		body = m.renderRewindPicker(totalW, vpH)
 	case m.showThemePicker:
@@ -2567,6 +2925,7 @@ func (m *model) renderHelp(width int) string {
 
 Studio shortcuts:
   Ctrl+M / Alt+M / F2                   - Open local model & engine switcher
+  Ctrl+S / /sessions                    - Open session switcher & create sessions
   /                                     - Open live slash command autocomplete
   Esc (while streaming)                 - Cancel in-flight generation cleanly
   Alt+1 / Alt+2 / Alt+3                 - Fill welcome starter prompt

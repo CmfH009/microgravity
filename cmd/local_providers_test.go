@@ -12,11 +12,14 @@ import (
 	"github.com/c-bata/go-prompt"
 	"github.com/CmfH009/microgravity/internal/config"
 	"github.com/CmfH009/microgravity/internal/engine"
+	"github.com/CmfH009/microgravity/internal/history"
 	"github.com/CmfH009/microgravity/internal/ui"
 )
 
 func isolateCmdTestEnv(t *testing.T) string {
 	t.Helper()
+	origSession := history.CurrentSession
+	t.Cleanup(func() { history.CurrentSession = origSession })
 	tmp := t.TempDir()
 	t.Setenv("HOME", tmp)
 	t.Setenv("USERPROFILE", tmp)

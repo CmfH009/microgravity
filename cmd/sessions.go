@@ -22,9 +22,9 @@ var sessionsCmd = &cobra.Command{
 		selected := sessions.RunTUI()
 		if selected != "" {
 			fmt.Printf("\nResuming session: %s\n", selected)
-			// Run chat cmd
 			sessionName = selected
-			chatCmd.Run(cmd, []string{})
+			tuiSessionName = selected
+			interactiveTUIRunner(cmd, []string{})
 		}
 	},
 }
@@ -41,23 +41,23 @@ var sessionsListCmd = &cobra.Command{
 		}
 
 		if len(list) == 0 {
-			fmt.Println(ui.PrintSystemInfo("No chat sessions found. Start one with: mg chat --session <name>"))
+			fmt.Println(ui.PrintSystemInfo("No chat sessions found. Start one with: mg --conversation <name>"))
 			return
 		}
 
 		boxStyle := lipgloss.NewStyle().
 			Border(lipgloss.RoundedBorder()).
-			BorderForeground(lipgloss.Color("39")).
+			BorderForeground(ui.RoleColor(ui.RoleBorder)).
 			Padding(1, 2)
 
 		var sb strings.Builder
-		sb.WriteString("🗂️ SAVED CHAT SESSIONS\n\n")
+		sb.WriteString("◆ SAVED SESSIONS\n\n")
 
 		for i, s := range list {
 			modStr := s.ModTime.Format(time.RFC822)
 			sb.WriteString(fmt.Sprintf("%d. %s  (%d bytes, modified %s)\n", i+1, s.Name, s.Size, modStr))
 		}
-		sb.WriteString("\nResume session: mg chat --session <name>")
+		sb.WriteString("\nResume session: mg --conversation <name>")
 
 		fmt.Println(boxStyle.Render(sb.String()))
 	},

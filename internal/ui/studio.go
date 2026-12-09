@@ -271,3 +271,49 @@ func wrapStudioRunes(s string, width int) string {
 	}
 	return strings.Join(out, "\n")
 }
+
+// CodeBlock represents a fenced Markdown code block extracted from an assistant response.
+type CodeBlock struct {
+	Language string
+	Code     string
+}
+
+// ExtractCodeBlocks extracts fenced triple-backtick code blocks from raw assistant output,
+// stripping <think>/<reasoning> blocks first so internal scratchpads never leak into copies.
+func ExtractCodeBlocks(raw string) []CodeBlock {
+	_, answer, _ := SplitThinkingBlocks(raw)
+	src := answer
+	if strings.TrimSpace(src) == "" {
+		src = raw
+	}
+	lines := strings.Split(strings.ReplaceAll(src, "\r\n", "\n"), "\n")
+
+	var blocks []CodeBlock
+	inFence := false
+	lang := ""
+	var buf []string
+
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if !inFence {
+			if strings.HasPrefix(trimmed, "```") {
+				inFence = true
+				lang = strings.TrimSpace(strings.TrimPrefix(trimmed, "```"))
+				buf = buf[:0]
+			}
+			continue
+		}
+		if strings.HasPrefix(trimmed, "```") {
+			blocks = append(blocks, CodeBlock{
+				Language: lang,
+				Code:     strings.Join(buf, "\n"),
+			})
+			inFence = false
+			lang = ""
+			buf = buf[:0]
+			continue
+		}
+		buf = append(buf, line)
+	}
+	return blocks
+}
