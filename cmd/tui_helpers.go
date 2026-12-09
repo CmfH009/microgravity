@@ -34,7 +34,7 @@ func (m *model) refreshLocalModelsCmd() tea.Cmd {
 		ctx = context.Background()
 	}
 	return func() tea.Msg {
-		probeCtx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
+		probeCtx, cancel := context.WithTimeout(ctx, 16*time.Second)
 		defer cancel()
 		return localModelsMsg{discovery: fn(probeCtx)}
 	}

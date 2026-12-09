@@ -97,6 +97,7 @@ func BuildEngineSession(ctx context.Context, opts SessionOptions) (*engine.Sessi
 		ExplicitProvider: opts.ExplicitProvider,
 	})
 	if resolved.RoutingMode == router.ModeLocalOnly && !opts.ExplicitBaseURL {
+		router.EnsureMagnitude(ctx, "")
 		disc := router.DiscoverLocalModels(ctx, router.DefaultDiscoveryEndpoints(opts.OllamaBaseURL))
 		resolved = router.ApplyLocalDiscovery(resolved, disc, opts.ExplicitModel)
 	}

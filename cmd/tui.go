@@ -348,6 +348,7 @@ func newModel(sess *engine.Session, ctx context.Context) *model {
 		alwaysAllowTools: make(map[string]bool),
 		slashHandler:     newSlashHandler(sess, nil, true),
 		discoverModelsFn: func(dctx context.Context) router.LocalDiscovery {
+			router.EnsureMagnitude(dctx, "")
 			return router.DiscoverLocalModels(dctx, router.DefaultDiscoveryEndpoints(ollamaURL))
 		},
 	}

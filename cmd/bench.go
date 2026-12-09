@@ -246,6 +246,7 @@ var benchCmd = &cobra.Command{
 	Short: "Benchmark local models (TTFT, tok/s, latency) across Ollama, Magnitude, NVMe, and LM Studio",
 	Run: func(cmd *cobra.Command, args []string) {
 		ctx := context.Background()
+		router.EnsureMagnitude(ctx, "")
 		disc := router.DiscoverLocalModels(ctx, router.DefaultDiscoveryEndpoints(""))
 		if len(disc.Models) == 0 {
 			fmt.Println(ui.PrintError(fmt.Errorf("no running local model servers detected (start Ollama or Magnitude)")))

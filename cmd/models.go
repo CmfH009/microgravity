@@ -14,6 +14,7 @@ import (
 	"github.com/CmfH009/microgravity/internal/huggingface"
 	"github.com/CmfH009/microgravity/internal/models"
 	"github.com/CmfH009/microgravity/internal/ollama"
+	"github.com/CmfH009/microgravity/internal/router"
 	"github.com/CmfH009/microgravity/internal/ui"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/shirou/gopsutil/v3/mem"
@@ -72,7 +73,9 @@ var modelsCmd = &cobra.Command{
 	Use:   "models",
 	Short: "Scan, search, download, and select local and cloud models",
 	Run: func(cmd *cobra.Command, args []string) {
-		selected, ok := models.RunTUIWithDeps(context.Background(), modelsScannerFactory(), hfClientFactory())
+		ctx := context.Background()
+		router.EnsureMagnitude(ctx, "")
+		selected, ok := models.RunTUIWithDeps(ctx, modelsScannerFactory(), hfClientFactory())
 		if ok {
 			ui.PrintStepSuccess(fmt.Sprintf("Active model set to: %s (%s)", selected.ID, selected.Name))
 		}
@@ -88,6 +91,7 @@ var modelsListCmd = &cobra.Command{
 		if ctx == nil {
 			ctx = context.Background()
 		}
+		router.EnsureMagnitude(ctx, "")
 		scanner := modelsScannerFactory()
 		catalog, err := scanner.Scan(ctx)
 		if err != nil {
