@@ -25,9 +25,12 @@ type ToolExecutionResult struct {
 }
 
 type Executor struct {
-	Registry    *tools.Registry
-	MCPRouter   map[string]*mcp.Client
-	maxParallel int
+	mu             sync.RWMutex
+	Registry       *tools.Registry
+	MCPRouter      map[string]*mcp.Client
+	maxParallel    int
+	suppressStdout bool
+	onToolEvent    func(ToolExecutionResult)
 }
 
 func New(registry *tools.Registry, mcpRouter map[string]*mcp.Client) *Executor {
@@ -38,6 +41,50 @@ func New(registry *tools.Registry, mcpRouter map[string]*mcp.Client) *Executor {
 		Registry:    registry,
 		MCPRouter:   mcpRouter,
 		maxParallel: maxParallelFromEnv(),
+	}
+}
+
+// SetSuppressStdout disables direct fmt.Println tool-card writes to os.Stdout
+// (required when running inside an alternate-screen Bubble Tea TUI).
+func (e *Executor) SetSuppressStdout(suppress bool) {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	e.suppressStdout = suppress
+	e.mu.Unlock()
+}
+
+// SetOnToolEvent registers a callback invoked synchronously whenever a tool
+// finishes executing so interactive UIs can render live tool cards.
+func (e *Executor) SetOnToolEvent(fn func(ToolExecutionResult)) {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	e.onToolEvent = fn
+	e.mu.Unlock()
+}
+
+func (e *Executor) emitToolResult(toolName string, args map[string]interface{}, duration time.Duration, success bool, output string) {
+	e.mu.RLock()
+	suppress := e.suppressStdout
+	cb := e.onToolEvent
+	e.mu.RUnlock()
+
+	if cb != nil {
+		cb(ToolExecutionResult{
+			ToolName:  toolName,
+			Arguments: args,
+			Output:    output,
+			Success:   success,
+			Duration:  duration,
+		})
+	}
+	if !suppress {
+		toolCard := ui.RenderToolCallCard(toolName, args, duration, success, output)
+		fmt.Println()
+		fmt.Println(toolCard)
 	}
 }
 
@@ -100,10 +147,7 @@ func (e *Executor) ExecuteTool(ctx context.Context, toolName string, args map[st
 func (e *Executor) HandleToolCall(ctx context.Context, toolName string, args map[string]interface{}, cwd string, activePlan *plan.Plan) (toolOutput string, success bool) {
 	output, success, duration := e.ExecuteTool(ctx, toolName, args)
 
-	// Render LipGloss Tool Call Card
-	toolCard := ui.RenderToolCallCard(toolName, args, duration, success, output)
-	fmt.Println()
-	fmt.Println(toolCard)
+	e.emitToolResult(toolName, args, duration, success, output)
 
 	return output, success
 }
@@ -143,9 +187,7 @@ func (e *Executor) executeToolCallsSequential(ctx context.Context, calls []cmdpa
 			allSuccess = false
 		}
 
-		toolCard := ui.RenderToolCallCard(call.ToolCall, call.Arguments, duration, success, output)
-		fmt.Println()
-		fmt.Println(toolCard)
+		e.emitToolResult(call.ToolCall, call.Arguments, duration, success, output)
 
 		if len(calls) > 1 {
 			sb.WriteString(fmt.Sprintf("── [Tool Call %d/%d: %s] ──\n%s\n\n", i+1, len(calls), call.ToolCall, strings.TrimSpace(output)))
@@ -197,9 +239,7 @@ func (e *Executor) executeToolCallsParallel(ctx context.Context, calls []cmdpars
 
 			// Serialize TUI rendering and plan updates.
 			renderMu.Lock()
-			toolCard := ui.RenderToolCallCard(c.ToolCall, c.Arguments, duration, success, output)
-			fmt.Println()
-			fmt.Println(toolCard)
+			e.emitToolResult(c.ToolCall, c.Arguments, duration, success, output)
 			if activePlan != nil {
 				if success {
 					activePlan.MarkNextPending(plan.StatusCompleted)

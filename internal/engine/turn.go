@@ -187,7 +187,15 @@ func (s *Session) ExecuteTurn(ctx context.Context, userInput string, turnImages 
 		routePlan := routerInst.Plan(rawUserInput, policy)
 
 		maxModelTokens := pruner.MaxTokensForModel(routePlan.BudgetModel)
-		sysPrompt := s.BuildSystemPrompt()
+		isLocalTurn := routePlan.Decision.Provider == router.ProviderOllama || routePlan.Decision.Provider == router.ProviderOpenAI
+		availableTools := s.GetAvailableTools()
+		var sysPrompt string
+		if isLocalTurn {
+			availableTools = selectToolsForLocalTurn(rawUserInput, availableTools)
+			sysPrompt = s.BuildLocalSystemPrompt(availableTools)
+		} else {
+			sysPrompt = s.BuildSystemPrompt()
+		}
 		sysTokens := pruner.EstimateTokens(sysPrompt)
 		outputReserve := 4096
 		if maxModelTokens <= 8192 {
@@ -214,8 +222,6 @@ func (s *Session) ExecuteTurn(ctx context.Context, userInput string, turnImages 
 			spinner:        spin,
 			passthrough:    writer,
 		}
-
-		availableTools := s.GetAvailableTools()
 
 		ctxCancel, cancel := context.WithCancel(ctx)
 		llmCh := make(chan *router.GenerateResult, 1)

@@ -61,34 +61,31 @@ type toolCardPalette struct {
 }
 
 func currentToolCardPalette() toolCardPalette {
+	borderColor := RoleColor(RoleBorder)
 	successColor := RoleColor(RoleSuccess)
 	errorColor := RoleColor(RoleError)
 	return toolCardPalette{
 		boxSuccess: lipgloss.NewStyle().
 			Border(lipgloss.RoundedBorder()).
-			BorderForeground(successColor).
+			BorderForeground(borderColor).
 			Padding(0, 1),
 		boxFailed: lipgloss.NewStyle().
 			Border(lipgloss.RoundedBorder()).
 			BorderForeground(errorColor).
 			Padding(0, 1),
 		header: lipgloss.NewStyle().
-			Foreground(RoleColor(RoleHighlight)).
+			Foreground(RoleColor(RoleText)).
 			Bold(true),
 		badgeSuccess: lipgloss.NewStyle().
-			Foreground(lipgloss.Color("15")).
-			Background(successColor).
-			Bold(true).
-			Padding(0, 1),
+			Foreground(successColor).
+			Bold(true),
 		badgeFailed: lipgloss.NewStyle().
-			Foreground(lipgloss.Color("15")).
-			Background(errorColor).
-			Bold(true).
-			Padding(0, 1),
+			Foreground(errorColor).
+			Bold(true),
 		meta: lipgloss.NewStyle().
 			Foreground(RoleColor(RoleTextMuted)),
 		key: lipgloss.NewStyle().
-			Foreground(RoleColor(RoleAccent)).
+			Foreground(RoleColor(RolePrimary)).
 			Bold(true),
 		val: lipgloss.NewStyle().
 			Foreground(RoleColor(RoleText)),
@@ -108,21 +105,22 @@ func refreshToolCardStyles() {
 }
 
 func getToolIcon(toolName string) string {
+	lower := strings.ToLower(toolName)
 	switch {
-	case strings.Contains(toolName, "search") || strings.Contains(toolName, "web") || strings.Contains(toolName, "http"):
-		return "🌐"
-	case strings.Contains(toolName, "file") || strings.Contains(toolName, "read") || strings.Contains(toolName, "write"):
-		return "📂"
-	case strings.Contains(toolName, "exec") || strings.Contains(toolName, "cmd") || strings.Contains(toolName, "run"):
-		return "⚙️"
-	case strings.Contains(toolName, "test") || strings.Contains(toolName, "audit") || strings.Contains(toolName, "check"):
-		return "🧪"
-	case strings.Contains(toolName, "subagent") || strings.Contains(toolName, "agent"):
-		return "🤖"
-	case strings.Contains(toolName, "git") || strings.Contains(toolName, "worktree"):
-		return "🌿"
+	case strings.Contains(lower, "search") || strings.Contains(lower, "web") || strings.Contains(lower, "http"):
+		return "◇"
+	case strings.Contains(lower, "file") || strings.Contains(lower, "read") || strings.Contains(lower, "write") || strings.Contains(lower, "edit"):
+		return "▪"
+	case strings.Contains(lower, "exec") || strings.Contains(lower, "cmd") || strings.Contains(lower, "run"):
+		return "›"
+	case strings.Contains(lower, "test") || strings.Contains(lower, "audit") || strings.Contains(lower, "check"):
+		return "◆"
+	case strings.Contains(lower, "subagent") || strings.Contains(lower, "agent"):
+		return "●"
+	case strings.Contains(lower, "git") || strings.Contains(lower, "worktree"):
+		return "◆"
 	default:
-		return "🛠️"
+		return "◦"
 	}
 }
 
@@ -160,11 +158,11 @@ func RenderCollapsibleToolCard(toolName string, args map[string]interface{}, dur
 	pal := currentToolCardPalette()
 	icon := getToolIcon(toolName)
 
-	statusBadge := pal.badgeSuccess.Render("SUCCESS")
+	statusBadge := pal.badgeSuccess.Render("● SUCCESS")
 	if !success {
-		statusBadge = pal.badgeFailed.Render("FAILED")
+		statusBadge = pal.badgeFailed.Render("× FAILED")
 	}
-	durationText := pal.meta.Render(fmt.Sprintf("⏱ %s", formatToolDuration(duration)))
+	durationText := pal.meta.Render(formatToolDuration(duration))
 
 	box := pal.boxSuccess
 	if !success {

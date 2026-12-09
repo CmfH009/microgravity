@@ -45,6 +45,10 @@ var (
 	rootBaseURL           string
 	rootLocalFastModel    string
 	rootLocalHeavyModel   string
+
+	// Injectable dispatch hooks for rootCmd unit tests.
+	interactiveTUIRunner = func(cmd *cobra.Command, args []string) { tuiCmd.Run(cmd, args) }
+	printModeRunner      = executePrintMode
 )
 
 func resolveRoutingMode(cfg *config.Config, localFlag bool, routingModeFlag string) string {
@@ -79,9 +83,13 @@ func isCloudModelID(modelID string) bool {
 
 var rootCmd = &cobra.Command{
 	Use:   "microgravity [flags]",
-	Short: "Microgravity is an AI agent CLI driven by the Gemma and Gemini model families",
-	Long: `Microgravity (mg) is an autonomous AI agent CLI and execution environment
-driven by local (Ollama/Gemma) and cloud-routed (Gemini/Gemma) LLM model architectures.`,
+	Short: "Microgravity is a local-only AI studio TUI & CLI that auto-uses your installed local models",
+	Long: `Microgravity (mg) is a local-only autonomous AI agent studio TUI and CLI
+that automatically discovers and routes across your installed local models via Ollama,
+Magnitude, llama.cpp NVMe, or LM Studio.
+
+Running 'mg' launches the interactive Minimalist Studio TUI by default.
+Use 'mg chat' for the lightweight prompt fallback, or '-p' / positional args for print mode.`,
 	Run: func(cmd *cobra.Command, args []string) {
 		if rootLogFile != "" {
 			if f, err := os.OpenFile(rootLogFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644); err == nil {
@@ -103,10 +111,6 @@ driven by local (Ollama/Gemma) and cloud-routed (Gemini/Gemma) LLM model archite
 				fmt.Printf("%s\n", ui.PrintError(fmt.Errorf("Unknown agent %q. Run 'mg agent' to list available agents.", rootAgent)))
 				os.Exit(1)
 			}
-		}
-
-		if rootModel != "" {
-			_ = config.SetActiveModel(rootModel)
 		}
 
 		if rootConversation != "" {
@@ -132,11 +136,11 @@ driven by local (Ollama/Gemma) and cloud-routed (Gemini/Gemma) LLM model archite
 		}
 
 		if targetPrompt != "" || rootInputFormat == "stream-json" {
-			executePrintMode(targetPrompt)
+			printModeRunner(targetPrompt)
 			return
 		}
 
-		// Interactive chat session
+		// Interactive Bubble Tea studio TUI session (mg chat remains available as lightweight fallback)
 		if rootPromptInteractive != "" {
 			initialPrompt = rootPromptInteractive
 		}
@@ -148,7 +152,7 @@ driven by local (Ollama/Gemma) and cloud-routed (Gemini/Gemma) LLM model archite
 			}
 		}
 
-		chatCmd.Run(cmd, args)
+		interactiveTUIRunner(cmd, args)
 	},
 }
 
@@ -190,6 +194,8 @@ func executePrintMode(prompt string) {
 		OpenAIBaseURL:    resolved.OpenAIBaseURL,
 		OpenAIAPIKey:     resolved.OpenAIAPIKey,
 		OpenAIModel:      resolved.OpenAIModel,
+		ExplicitModel:    strings.TrimSpace(rootModel) != "",
+		ExplicitBaseURL:  strings.TrimSpace(rootBaseURL) != "",
 	}
 
 	sess, cleanup, err := BuildEngineSession(ctx, opts)
@@ -198,8 +204,6 @@ func executePrintMode(prompt string) {
 		return
 	}
 	defer cleanup()
-
-	isNonTextOutput := strings.ToLower(rootOutputFormat) == "json" || strings.ToLower(rootOutputFormat) == "stream-json"
 
 	if rootInputFormat == "stream-json" {
 		scanner := bufio.NewScanner(os.Stdin)
@@ -218,31 +222,75 @@ func executePrintMode(prompt string) {
 				prompt = line
 			}
 
-			var outWriter io.Writer
-			if isNonTextOutput {
-				outWriter = io.Discard
-			}
-
-			res, _ := sess.RunPrompt(ctx, prompt, nil, outWriter)
-			emitOutput(prompt, res)
+			_ = dispatchPrintTurn(prompt, rootOutputFormat, rootJSONSchema, os.Stdout, func(p string, w interface{ Write([]byte) (int, error) }) (string, error) {
+				return sess.RunPrompt(ctx, p, nil, w)
+			})
 		}
 		return
 	}
 
-	var outWriter io.Writer
-	if isNonTextOutput {
-		outWriter = io.Discard
-	}
-
-	res, err := sess.RunPrompt(ctx, prompt, nil, outWriter)
-	if err != nil {
+	if err := dispatchPrintTurn(prompt, rootOutputFormat, rootJSONSchema, os.Stdout, func(p string, w interface{ Write([]byte) (int, error) }) (string, error) {
+		return sess.RunPrompt(ctx, p, nil, w)
+	}); err != nil {
 		fmt.Fprintf(os.Stderr, "%s\n", ui.PrintError(err))
 	}
-	emitOutput(prompt, res)
+}
+
+type trackingPrintWriter struct {
+	w               io.Writer
+	wrote           int
+	endsWithNewline bool
+}
+
+func (tw *trackingPrintWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	n, err := tw.w.Write(p)
+	tw.wrote += n
+	if n > 0 {
+		tw.endsWithNewline = p[n-1] == '\n'
+	}
+	return n, err
+}
+
+func dispatchPrintTurn(
+	prompt, outputFormat, jsonSchema string,
+	out io.Writer,
+	runFn func(prompt string, w interface{ Write([]byte) (int, error) }) (string, error),
+) error {
+	formatLower := strings.ToLower(strings.TrimSpace(outputFormat))
+	isNonTextOutput := formatLower == "json" || formatLower == "stream-json" || strings.TrimSpace(jsonSchema) != ""
+
+	var tracker *trackingPrintWriter
+	var runWriter io.Writer = io.Discard
+	if !isNonTextOutput {
+		tracker = &trackingPrintWriter{w: out}
+		runWriter = tracker
+	}
+
+	res, err := runFn(prompt, runWriter)
+	if err != nil {
+		return err
+	}
+
+	if tracker != nil && tracker.wrote > 0 {
+		if !tracker.endsWithNewline {
+			_, _ = fmt.Fprintln(out)
+		}
+		return nil
+	}
+
+	emitOutputTo(out, prompt, res, outputFormat, jsonSchema)
+	return nil
 }
 
 func emitOutput(prompt, response string) {
-	if rootJSONSchema != "" {
+	emitOutputTo(os.Stdout, prompt, response, rootOutputFormat, rootJSONSchema)
+}
+
+func emitOutputTo(out io.Writer, prompt, response, outputFormat, jsonSchema string) {
+	if jsonSchema != "" {
 		// Enforce / validate JSON schema
 		if !strings.HasPrefix(strings.TrimSpace(response), "{") && !strings.HasPrefix(strings.TrimSpace(response), "[") {
 			// Wrap structured response
@@ -255,35 +303,35 @@ func emitOutput(prompt, response string) {
 		}
 	}
 
-	switch strings.ToLower(rootOutputFormat) {
+	switch strings.ToLower(outputFormat) {
 	case "json":
 		type jsonResp struct {
 			Prompt    string `json:"prompt"`
 			Response  string `json:"response"`
 			Timestamp string `json:"timestamp"`
 		}
-		out := jsonResp{
+		outObj := jsonResp{
 			Prompt:    prompt,
 			Response:  response,
 			Timestamp: time.Now().Format(time.RFC3339),
 		}
-		data, _ := json.MarshalIndent(out, "", "  ")
-		fmt.Println(string(data))
+		data, _ := json.MarshalIndent(outObj, "", "  ")
+		_, _ = fmt.Fprintln(out, string(data))
 	case "stream-json":
 		type ndjsonResp struct {
 			Type      string `json:"type"`
 			Content   string `json:"content"`
 			Timestamp string `json:"timestamp"`
 		}
-		out := ndjsonResp{
+		outObj := ndjsonResp{
 			Type:      "response",
 			Content:   response,
 			Timestamp: time.Now().Format(time.RFC3339),
 		}
-		data, _ := json.Marshal(out)
-		fmt.Println(string(data))
+		data, _ := json.Marshal(outObj)
+		_, _ = fmt.Fprintln(out, string(data))
 	default:
-		fmt.Println(response)
+		_, _ = fmt.Fprintln(out, response)
 	}
 }
 

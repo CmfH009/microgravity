@@ -11,16 +11,19 @@ import (
 type ThemeRole string
 
 const (
-	RolePrimary   ThemeRole = "primary"   // cyan - main actions, primary text
-	RoleSuccess   ThemeRole = "success"   // mint/green - success states
-	RoleAccent    ThemeRole = "accent"    // purple/violet - secondary emphasis
-	RoleBrand     ThemeRole = "brand"     // pink/magenta - brand identity
-	RoleHighlight ThemeRole = "highlight" // orange/gold - warnings, highlights
-	RoleSeparator ThemeRole = "separator" // indigo - dividers
-	RoleSystem    ThemeRole = "system"    // gray - muted/system text
-	RoleError     ThemeRole = "error"     // red - errors, failures
-	RoleText      ThemeRole = "text"      // white - primary text
-	RoleTextMuted ThemeRole = "text_muted" // light gray - secondary text
+	RolePrimary    ThemeRole = "primary"    // restrained cool cyan - main actions, focus
+	RoleSuccess    ThemeRole = "success"    // semantic green - success pills & diff additions
+	RoleAccent     ThemeRole = "accent"     // slate/indigo - secondary emphasis
+	RoleBrand      ThemeRole = "brand"      // studio crisp title identity
+	RoleHighlight  ThemeRole = "highlight"  // semantic amber - warnings & approval prompts
+	RoleSeparator  ThemeRole = "separator"  // hairline rules
+	RoleSystem     ThemeRole = "system"     // muted slate - reasoning/system labels
+	RoleError      ThemeRole = "error"      // semantic red - errors & diff deletions
+	RoleText       ThemeRole = "text"       // crisp foreground text
+	RoleTextMuted  ThemeRole = "text_muted" // muted secondary text
+	RoleBackground ThemeRole = "background" // primary studio canvas
+	RoleSurface    ThemeRole = "surface"    // elevated card/composer surface
+	RoleBorder     ThemeRole = "border"     // crisp hairline borders
 )
 
 // Theme defines the complete Microgravity visual color system.
@@ -43,41 +46,42 @@ type Theme struct {
 	Border      lipgloss.Color
 }
 
-// DarkTheme is the default space-themed palette: deep backgrounds with
-// electric cyan, emerald, violet, and pink accents.
+// DarkTheme is the default Minimalist Studio palette: deep monochrome surfaces
+// (#111318 / #181b22), crisp hairline grays, a single restrained cool cyan accent,
+// and semantic green/amber/red reserved for state pills and diffs.
 var DarkTheme = Theme{
-	Name: "dark",
-	Primary:     lipgloss.Color("39"),  // electric cyan
-	Success:     lipgloss.Color("48"),  // emerald mint
-	Accent:      lipgloss.Color("99"),  // deep violet
-	Brand:       lipgloss.Color("213"), // hot pink
-	Highlight:   lipgloss.Color("214"), // glowing gold
-	Separator:   lipgloss.Color("63"),  // indigo
-	System:      lipgloss.Color("240"), // dark slate
-	Error:       lipgloss.Color("196"), // error red
-	Text:        lipgloss.Color("15"),  // white
-	TextMuted:   lipgloss.Color("246"), // light muted gray
-	Background:  lipgloss.Color("235"), // near-black
-	Surface:     lipgloss.Color("237"), // slightly lighter than bg
-	Border:      lipgloss.Color("239"), // subtle border
+	Name:       "dark",
+	Primary:    lipgloss.Color("#58c4dc"), // restrained cool studio cyan
+	Success:    lipgloss.Color("#4ade80"), // semantic green (state pills & diffs)
+	Accent:     lipgloss.Color("#64748b"), // cool studio slate
+	Brand:      lipgloss.Color("#e6edf3"), // crisp monochrome studio ink
+	Highlight:  lipgloss.Color("#f59e0b"), // semantic amber (warnings & approval)
+	Separator:  lipgloss.Color("#2a2f3a"), // clean hairline rule
+	System:     lipgloss.Color("#6b7280"), // muted studio gray
+	Error:      lipgloss.Color("#f87171"), // semantic red (errors & diff deletes)
+	Text:       lipgloss.Color("#e6edf3"), // high-legibility off-white
+	TextMuted:  lipgloss.Color("#8b949e"), // clean muted gray
+	Background: lipgloss.Color("#111318"), // studio obsidian canvas
+	Surface:    lipgloss.Color("#181b22"), // elevated card & composer surface
+	Border:     lipgloss.Color("#2a2f3a"), // crisp hairline border
 }
 
-// LightTheme is a high-contrast daylight variant for bright terminals.
+// LightTheme is a high-contrast Minimalist Studio daylight variant for bright terminals.
 var LightTheme = Theme{
-	Name: "light",
-	Primary:     lipgloss.Color("39"),  // electric cyan
-	Success:     lipgloss.Color("28"),  // forest green
-	Accent:      lipgloss.Color("93"),  // medium purple
-	Brand:       lipgloss.Color("161"), // deep pink
-	Highlight:   lipgloss.Color("166"), // orange
-	Separator:   lipgloss.Color("60"),  // indigo
-	System:      lipgloss.Color("244"), // light gray
-	Error:       lipgloss.Color("124"), // brick red
-	Text:        lipgloss.Color("234"), // near-black text
-	TextMuted:   lipgloss.Color("245"), // light muted
-	Background:  lipgloss.Color("255"), // white
-	Surface:     lipgloss.Color("252"), // off-white
-	Border:      lipgloss.Color("247"), // subtle border
+	Name:       "light",
+	Primary:    lipgloss.Color("#0284c7"), // restrained cool studio cyan-blue
+	Success:    lipgloss.Color("#16a34a"), // semantic green
+	Accent:     lipgloss.Color("#64748b"), // cool slate
+	Brand:      lipgloss.Color("#111827"), // crisp studio ink
+	Highlight:  lipgloss.Color("#d97706"), // semantic amber
+	Separator:  lipgloss.Color("#d1d5db"), // hairline rule
+	System:     lipgloss.Color("#6b7280"), // muted gray
+	Error:      lipgloss.Color("#dc2626"), // semantic red
+	Text:       lipgloss.Color("#111827"), // near-black studio ink
+	TextMuted:  lipgloss.Color("#6b7280"), // muted secondary gray
+	Background: lipgloss.Color("#ffffff"), // studio white canvas
+	Surface:    lipgloss.Color("#f3f4f6"), // elevated light surface
+	Border:     lipgloss.Color("#d1d5db"), // crisp hairline border
 }
 
 // TokyoNightTheme is a moody indigo-and-neon palette inspired by Tokyo Night.
@@ -173,7 +177,7 @@ func SetTheme(name string) {
 	switch normalized {
 	case "light":
 		next = LightTheme
-	case "dark":
+	case "dark", "studio":
 		next = DarkTheme
 	case "tokyo-night", "tokyonight":
 		next = TokyoNightTheme
@@ -219,6 +223,12 @@ func RoleColor(role ThemeRole) lipgloss.Color {
 		return t.Text
 	case RoleTextMuted:
 		return t.TextMuted
+	case RoleBackground:
+		return t.Background
+	case RoleSurface:
+		return t.Surface
+	case RoleBorder:
+		return t.Border
 	default:
 		return t.Primary
 	}

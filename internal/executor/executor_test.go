@@ -135,3 +135,37 @@ func TestExecuteToolCalls_WithActivePlan(t *testing.T) {
 	}
 }
 
+func TestExecutor_SuppressStdoutAndEmitToolEvent(t *testing.T) {
+	registry := tools.NewRegistry()
+	eb := events.NewEventBus()
+	sched := scheduler.New()
+	defer sched.Stop()
+	tools.RegisterBuiltins(registry, eb, sched, nil, nil)
+
+	exec := New(registry, nil)
+	exec.SetSuppressStdout(true)
+
+	var received []ToolExecutionResult
+	exec.SetOnToolEvent(func(res ToolExecutionResult) {
+		received = append(received, res)
+	})
+
+	calls := []cmdparse.ToolCall{
+		{ToolCall: "get_current_time", Arguments: map[string]interface{}{}},
+	}
+	out, allSuccess := exec.ExecuteToolCalls(context.Background(), calls, ".", nil)
+	if !allSuccess {
+		t.Fatalf("expected success, got output: %s", out)
+	}
+	if len(received) != 1 {
+		t.Fatalf("expected 1 live tool event, got %d", len(received))
+	}
+	if received[0].ToolName != "get_current_time" || !received[0].Success {
+		t.Fatalf("unexpected tool event: %+v", received[0])
+	}
+	if !strings.Contains(received[0].Output, "Current Date & Time") {
+		t.Fatalf("expected tool output in event, got %q", received[0].Output)
+	}
+}
+
+

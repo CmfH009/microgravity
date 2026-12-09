@@ -15,11 +15,34 @@ func EstimateTokens(text string) int {
 
 // MaxTokensForModel returns the optimal working pruning context budget for a given model.
 func MaxTokensForModel(model string) int {
-	m := strings.ToLower(model)
+	m := strings.ToLower(strings.TrimSpace(model))
+	// Respect explicit context-length tags like ":16k", ":32k", ":64k", ":128k", ":256k".
+	switch {
+	case strings.HasSuffix(m, ":256k") || strings.Contains(m, "-256k"):
+		return 262144
+	case strings.HasSuffix(m, ":128k") || strings.Contains(m, "-128k"):
+		return 131072
+	case strings.HasSuffix(m, ":64k") || strings.Contains(m, "-64k"):
+		return 65536
+	case strings.HasSuffix(m, ":32k") || strings.Contains(m, "-32k"):
+		return 32768
+	case strings.HasSuffix(m, ":16k") || strings.Contains(m, "-16k"):
+		return 16384
+	}
 	if strings.Contains(m, "gemini-1.5-pro") || strings.Contains(m, "gemini-2.5-pro") || strings.Contains(m, "gemini-3.1-pro") {
 		return 256000
 	}
 	if strings.Contains(m, "gemini") || strings.Contains(m, "flash") || strings.Contains(m, "pro") {
+		return 128000
+	}
+	isGGUF := strings.HasPrefix(m, "hf:") || strings.HasSuffix(m, ".gguf")
+	if isGGUF && (strings.Contains(m, "gemma4") || strings.Contains(m, "gemma-4")) {
+		return 128000
+	}
+	if strings.Contains(m, "qwen3.5") || strings.Contains(m, "qwen-3.5") || strings.Contains(m, "qwen4") || strings.Contains(m, "qwen-4") {
+		return 128000
+	}
+	if strings.Contains(m, "lfm3") || strings.Contains(m, "lfm-3") || strings.Contains(m, "lfm2.5") || strings.Contains(m, "lfm-2.5") || strings.Contains(m, "lfm2") {
 		return 128000
 	}
 	if strings.Contains(m, "llama") {

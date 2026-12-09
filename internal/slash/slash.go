@@ -37,6 +37,7 @@ const (
 	ActionPickModel        Action = "pick_model"
 	ActionPickSkill        Action = "pick_skill"
 	ActionPaste            Action = "paste"
+	ActionCopy             Action = "copy"
 	ActionRefreshGit       Action = "refresh_git"
 )
 
@@ -72,6 +73,7 @@ func Catalog() []CommandSpec {
 		{Name: "/quit", Description: "Exit the chat session"},
 		{Name: "/help", Description: "Show available commands"},
 		{Name: "/clear", Description: "Clear context history"},
+		{Name: "/copy", Description: "Copy the last assistant answer to clipboard"},
 		{Name: "/skills", Description: "List loaded skills"},
 		{Name: "/subagents", Description: "List, spawn, or kill subagents (/subagents list|spawn|kill-all)"},
 		{Name: "/schedule", Description: "Schedule timers or cron jobs (/schedule timer 10s 'task')"},
@@ -306,6 +308,11 @@ func (h *Handler) Execute(ctx context.Context, raw string) Result {
 		return Result{
 			Handled: true,
 			Action:  ActionExit,
+		}
+	case "/copy":
+		return Result{
+			Handled: true,
+			Action:  ActionCopy,
 		}
 
 	case "/clear":

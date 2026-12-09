@@ -9,26 +9,30 @@ import (
 )
 
 func TestDarkThemeRoles(t *testing.T) {
-	assert.Equal(t, lipgloss.Color("39"), RoleColor(RolePrimary))
-	assert.Equal(t, lipgloss.Color("48"), RoleColor(RoleSuccess))
-	assert.Equal(t, lipgloss.Color("99"), RoleColor(RoleAccent))
-	assert.Equal(t, lipgloss.Color("213"), RoleColor(RoleBrand))
-	assert.Equal(t, lipgloss.Color("214"), RoleColor(RoleHighlight))
-	assert.Equal(t, lipgloss.Color("196"), RoleColor(RoleError))
-	assert.Equal(t, lipgloss.Color("15"), RoleColor(RoleText))
-	assert.Equal(t, lipgloss.Color("246"), RoleColor(RoleTextMuted))
+	SetTheme("dark")
+	assert.Equal(t, lipgloss.Color("#58c4dc"), RoleColor(RolePrimary))
+	assert.Equal(t, lipgloss.Color("#4ade80"), RoleColor(RoleSuccess))
+	assert.Equal(t, lipgloss.Color("#64748b"), RoleColor(RoleAccent))
+	assert.Equal(t, lipgloss.Color("#e6edf3"), RoleColor(RoleBrand))
+	assert.Equal(t, lipgloss.Color("#f59e0b"), RoleColor(RoleHighlight))
+	assert.Equal(t, lipgloss.Color("#f87171"), RoleColor(RoleError))
+	assert.Equal(t, lipgloss.Color("#e6edf3"), RoleColor(RoleText))
+	assert.Equal(t, lipgloss.Color("#8b949e"), RoleColor(RoleTextMuted))
+	assert.Equal(t, lipgloss.Color("#111318"), RoleColor(RoleBackground))
+	assert.Equal(t, lipgloss.Color("#181b22"), RoleColor(RoleSurface))
+	assert.Equal(t, lipgloss.Color("#2a2f3a"), RoleColor(RoleBorder))
 }
 
 func TestSetThemeLight(t *testing.T) {
 	SetTheme("light")
-	assert.Equal(t, lipgloss.Color("39"), RoleColor(RolePrimary))
-	assert.Equal(t, lipgloss.Color("28"), RoleColor(RoleSuccess))
-	assert.Equal(t, lipgloss.Color("234"), RoleColor(RoleText))
+	assert.Equal(t, lipgloss.Color("#0284c7"), RoleColor(RolePrimary))
+	assert.Equal(t, lipgloss.Color("#16a34a"), RoleColor(RoleSuccess))
+	assert.Equal(t, lipgloss.Color("#111827"), RoleColor(RoleText))
 
 	// Reset
 	SetTheme("dark")
-	assert.Equal(t, lipgloss.Color("48"), RoleColor(RoleSuccess))
-	assert.Equal(t, lipgloss.Color("15"), RoleColor(RoleText))
+	assert.Equal(t, lipgloss.Color("#4ade80"), RoleColor(RoleSuccess))
+	assert.Equal(t, lipgloss.Color("#e6edf3"), RoleColor(RoleText))
 }
 
 func TestSetThemeUnknown(t *testing.T) {

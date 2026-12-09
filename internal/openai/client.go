@@ -44,7 +44,7 @@ var _ router.Provider = (*Client)(nil)
 
 func newDefaultHTTPClient() *http.Client {
 	return httputil.NewClient(httputil.ClientConfig{
-		ResponseHeaderTimeout: 45 * time.Second,
+		ResponseHeaderTimeout: 3 * time.Minute,
 	})
 }
 
@@ -145,9 +145,11 @@ type streamToolCallDelta struct {
 type streamChoice struct {
 	Index int `json:"index"`
 	Delta struct {
-		Role      string                `json:"role,omitempty"`
-		Content   string                `json:"content,omitempty"`
-		ToolCalls []streamToolCallDelta `json:"tool_calls,omitempty"`
+		Role             string                `json:"role,omitempty"`
+		Content          string                `json:"content,omitempty"`
+		ReasoningContent string                `json:"reasoning_content,omitempty"`
+		Reasoning        string                `json:"reasoning,omitempty"`
+		ToolCalls        []streamToolCallDelta `json:"tool_calls,omitempty"`
 	} `json:"delta"`
 	FinishReason *string `json:"finish_reason,omitempty"`
 }
@@ -164,9 +166,11 @@ type nonStreamToolCall struct {
 type nonStreamChoice struct {
 	Index   int `json:"index"`
 	Message struct {
-		Role      string              `json:"role"`
-		Content   string              `json:"content"`
-		ToolCalls []nonStreamToolCall `json:"tool_calls,omitempty"`
+		Role             string              `json:"role"`
+		Content          string              `json:"content"`
+		ReasoningContent string              `json:"reasoning_content,omitempty"`
+		Reasoning        string              `json:"reasoning,omitempty"`
+		ToolCalls        []nonStreamToolCall `json:"tool_calls,omitempty"`
 	} `json:"message"`
 	FinishReason string `json:"finish_reason,omitempty"`
 }
@@ -428,6 +432,15 @@ func (c *Client) GenerateWithTools(ctx context.Context, model, prompt string, im
 	chunks := 0
 	validChunks := 0
 	receivedDone := false
+	inReasoning := false
+
+	closeReasoning := func() {
+		if inReasoning {
+			fmt.Fprint(out, "</think>\n")
+			fullResponse.WriteString("</think>\n")
+			inReasoning = false
+		}
+	}
 
 	for scanner.Scan() {
 		if err := ctx.Err(); err != nil {
@@ -472,9 +485,26 @@ func (c *Client) GenerateWithTools(ctx context.Context, model, prompt string, im
 		}
 		if len(chunk.Choices) > 0 {
 			delta := chunk.Choices[0].Delta
+			reasoning := delta.ReasoningContent
+			if reasoning == "" {
+				reasoning = delta.Reasoning
+			}
+			if reasoning != "" {
+				if !inReasoning {
+					fmt.Fprint(out, "<think>")
+					fullResponse.WriteString("<think>")
+					inReasoning = true
+				}
+				fmt.Fprint(out, reasoning)
+				fullResponse.WriteString(reasoning)
+			}
 			if delta.Content != "" {
+				closeReasoning()
 				fmt.Fprint(out, delta.Content)
 				fullResponse.WriteString(delta.Content)
+			}
+			if len(delta.ToolCalls) > 0 {
+				closeReasoning()
 			}
 			for _, tc := range delta.ToolCalls {
 				idx := resolveToolCallIndex(tc, toolAccum, &lastToolIdx)
@@ -511,6 +541,7 @@ func (c *Client) GenerateWithTools(ctx context.Context, model, prompt string, im
 	if !receivedDone {
 		return nil, fmt.Errorf("openai SSE stream ended prematurely without [DONE]: %w", io.ErrUnexpectedEOF)
 	}
+	closeReasoning()
 
 	toolCalls, err := finalizeToolCalls(toolAccum)
 	if err != nil {
@@ -556,8 +587,20 @@ func (c *Client) decodeNonStreamingResponse(ctx context.Context, model, prompt s
 	}
 
 	msg := resp.Choices[0].Message
-	if msg.Content != "" {
-		fmt.Fprint(out, msg.Content)
+	combinedContent := msg.Content
+	reasoning := strings.TrimSpace(msg.ReasoningContent)
+	if reasoning == "" {
+		reasoning = strings.TrimSpace(msg.Reasoning)
+	}
+	if reasoning != "" {
+		if combinedContent != "" {
+			combinedContent = "<think>" + reasoning + "</think>\n" + combinedContent
+		} else {
+			combinedContent = "<think>" + reasoning + "</think>"
+		}
+	}
+	if combinedContent != "" {
+		fmt.Fprint(out, combinedContent)
 	}
 	var toolCalls []cmdparse.ToolCall
 	for i, tc := range msg.ToolCalls {
@@ -591,7 +634,7 @@ func (c *Client) decodeNonStreamingResponse(ctx context.Context, model, prompt s
 	budget.Record(model, promptTokens, compTokens)
 
 	return &GenerateResult{
-		Text:      msg.Content,
+		Text:      combinedContent,
 		ToolCalls: toolCalls,
 	}, nil
 }

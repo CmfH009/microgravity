@@ -125,6 +125,8 @@ var chatCmd = &cobra.Command{
 			AddDirs:          rootAddDirs,
 			Sandbox:          rootSandbox,
 			DryRun:           rootDryRun,
+			ExplicitModel:    strings.TrimSpace(rootModel) != "" || cmd.Flags().Changed("model"),
+			ExplicitBaseURL:  strings.TrimSpace(rootBaseURL) != "",
 		}
 
 		sess, cleanup, err := BuildEngineSession(ctx, opts)
@@ -136,24 +138,28 @@ var chatCmd = &cobra.Command{
 
 		_ = sess.LoadSavedHistory()
 
-		ollamaClient := ollama.NewClient(baseURL)
+		ollamaClient := ollama.NewClient(sess.Config.OllamaBaseURL)
 		localModelStatus := ""
-		if opts.OpenAIBaseURL != "" {
-			if modelsList, lErr := sess.OpenAIClient.ListModels(ctx); lErr == nil && len(modelsList) > 0 {
-				localModelStatus = modelsList[0]
-			} else if opts.OpenAIModel != "" {
-				localModelStatus = opts.OpenAIModel
+		if sess.Config.OpenAIBaseURL != "" {
+			if sess.Config.OpenAIModel != "" {
+				localModelStatus = sess.Config.OpenAIModel
+			} else if sess.OpenAIClient != nil {
+				if modelsList, lErr := sess.OpenAIClient.ListModels(ctx); lErr == nil && len(modelsList) > 0 {
+					localModelStatus = modelsList[0]
+				} else {
+					localModelStatus = sess.Config.OpenAIBaseURL
+				}
 			} else {
-				localModelStatus = opts.OpenAIBaseURL
+				localModelStatus = sess.Config.OpenAIBaseURL
 			}
 		} else {
 			ollama.EnsureOllama()
-			hasModel, _ := ollamaClient.HasModel(ctx, modelName)
-			daemon := updater.NewDaemon(ollamaClient, modelName)
+			hasModel, _ := ollamaClient.HasModel(ctx, sess.Config.LocalModelName)
+			daemon := updater.NewDaemon(ollamaClient, sess.Config.LocalModelName)
 			daemon.Start()
 			defer daemon.Stop()
 			if hasModel {
-				localModelStatus = modelName
+				localModelStatus = sess.Config.LocalModelName
 			}
 		}
 

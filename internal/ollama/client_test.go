@@ -113,3 +113,27 @@ func TestClient_GenerateWithTools_OllamaToolCall(t *testing.T) {
 	}
 }
 
+func TestClient_GenerateWithTools_ThinkingFieldWrappedInThinkTags(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		w.Write([]byte(`{"message": {"role": "assistant", "thinking": "Inspecting prompt. "}, "done": false}` + "\n"))
+		w.Write([]byte(`{"message": {"role": "assistant", "thinking": "Ready."}, "done": false}` + "\n"))
+		w.Write([]byte(`{"message": {"role": "assistant", "content": "Clean answer."}, "done": true}` + "\n"))
+	}))
+	defer server.Close()
+
+	client := NewClient(server.URL)
+	var out bytes.Buffer
+	res, err := client.GenerateWithTools(context.Background(), "gemma4:e2b", "hello", nil, nil, &out)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	want := "<think>Inspecting prompt. Ready.</think>\nClean answer."
+	if res.Text != want {
+		t.Fatalf("res.Text = %q, want %q", res.Text, want)
+	}
+	if out.String() != want+"\n" {
+		t.Fatalf("streamed out = %q, want %q", out.String(), want+"\n")
+	}
+}
+

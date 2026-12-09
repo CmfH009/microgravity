@@ -285,4 +285,37 @@ func TestConfigLocalFirstAndThemeRoundTrip(t *testing.T) {
 	}
 }
 
+func TestSetLocalModelSelection_PersistsAndClearsOpenAIBackend(t *testing.T) {
+	tempHome := t.TempDir()
+	t.Setenv("USERPROFILE", tempHome)
+	t.Setenv("HOME", tempHome)
+
+	// Switching to a Magnitude/OpenAI local model persists ActiveModel + OpenAIBaseURL + OpenAIModel.
+	magID := "hf:HauhauCS/Gemma-4-E4B-Uncensored-HauhauCS-Aggressive/Gemma-4-E4B-Uncensored-HauhauCS-Aggressive-Q4_K_P.gguf"
+	magURL := "http://127.0.0.1:10100/inference/v1"
+	if err := SetLocalModelSelection(magID, magURL, magID); err != nil {
+		t.Fatalf("SetLocalModelSelection(magnitude) failed: %v", err)
+	}
+	cfg, err := LoadConfig()
+	if err != nil {
+		t.Fatalf("LoadConfig failed: %v", err)
+	}
+	if cfg.ActiveModel != magID || cfg.OpenAIBaseURL != magURL || cfg.OpenAIModel != magID {
+		t.Fatalf("unexpected magnitude persisted config: %+v", cfg)
+	}
+
+	// Switching back to an Ollama model clears OpenAIBaseURL and OpenAIModel.
+	if err := SetLocalModelSelection("gemma4:e2b", "", ""); err != nil {
+		t.Fatalf("SetLocalModelSelection(ollama) failed: %v", err)
+	}
+	cfg, err = LoadConfig()
+	if err != nil {
+		t.Fatalf("LoadConfig reload failed: %v", err)
+	}
+	if cfg.ActiveModel != "gemma4:e2b" || cfg.OpenAIBaseURL != "" || cfg.OpenAIModel != "" {
+		t.Fatalf("expected stale OpenAI fields cleared for ollama, got %+v", cfg)
+	}
+}
+
+
 

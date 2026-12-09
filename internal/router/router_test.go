@@ -70,10 +70,10 @@ func TestNormalizeRoutingMode(t *testing.T) {
 		{"offline", ModeLocalOnly},
 		{"hybrid", ModeHybrid},
 		{"auto", ModeHybrid},
-		{"", ModeHybrid},
+		{"", ModeLocalOnly},
 		{"cloud-only", ModeCloudOnly},
 		{"CLOUD", ModeCloudOnly},
-		{"unknown-mode", ModeHybrid},
+		{"unknown-mode", ModeLocalOnly},
 	}
 
 	for _, tc := range tests {
@@ -116,28 +116,29 @@ func TestResolveConfig_UnifiedPrecedenceAndBugFixes(t *testing.T) {
 		t.Setenv("MG_LOCAL_HEAVY_MODEL", "")
 	}
 
-	t.Run("default hybrid config leaves ExplicitProvider empty so hybrid works in print/chat/tui", func(t *testing.T) {
+	t.Run("default config uses local-only routing and skips cloud auth", func(t *testing.T) {
 		clearEnv(t)
 		res := ResolveConfig(ConfigInput{Config: &config.Config{}})
-		if res.RoutingMode != ModeHybrid {
-			t.Fatalf("RoutingMode = %q, want hybrid", res.RoutingMode)
+		if res.RoutingMode != ModeLocalOnly {
+			t.Fatalf("RoutingMode = %q, want local-only", res.RoutingMode)
 		}
 		if res.ExplicitProvider != "" {
-			t.Fatalf("ExplicitProvider = %q, want empty for default hybrid", res.ExplicitProvider)
+			t.Fatalf("ExplicitProvider = %q, want empty for default local-only", res.ExplicitProvider)
 		}
-		if res.CloudModel != DefaultCloudModel || res.LocalModel != DefaultLocalModel {
+		if res.ActiveModel != DefaultLocalModel || res.LocalModel != DefaultLocalModel {
 			t.Fatalf("unexpected defaults: %+v", res)
 		}
-		if res.SkipCloudAuth() {
-			t.Fatal("default hybrid must NOT skip cloud auth")
+		if !res.SkipCloudAuth() {
+			t.Fatal("default local-only must skip cloud auth")
 		}
 	})
 
-	t.Run("explicit --model cloud flag sets ExplicitProvider=cloud", func(t *testing.T) {
+	t.Run("explicit --routing-mode hybrid + --model cloud flag sets ExplicitProvider=cloud", func(t *testing.T) {
 		clearEnv(t)
 		res := ResolveConfig(ConfigInput{
-			Config:    &config.Config{},
-			ModelFlag: "gemini-3.1-pro",
+			Config:      &config.Config{},
+			RoutingMode: "hybrid",
+			ModelFlag:   "gemini-3.1-pro",
 		})
 		if res.ExplicitProvider != ProviderCloud || res.CloudModel != "gemini-3.1-pro" || res.ActiveModel != "gemini-3.1-pro" {
 			t.Fatalf("unexpected resolved config: %+v", res)
@@ -149,9 +150,6 @@ func TestResolveConfig_UnifiedPrecedenceAndBugFixes(t *testing.T) {
 		res := ResolveConfig(ConfigInput{
 			Config: &config.Config{ActiveModel: "orbit-thinker:latest"},
 		})
-		if res.ExplicitProvider != ProviderOllama {
-			t.Fatalf("ExplicitProvider = %q, want ollama", res.ExplicitProvider)
-		}
 		if res.LocalModel != "orbit-thinker:latest" {
 			t.Fatalf("LocalModel = %q, want orbit-thinker:latest", res.LocalModel)
 		}

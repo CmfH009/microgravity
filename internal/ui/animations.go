@@ -170,14 +170,12 @@ func PrintModelInfo(model string, size string) {
 	fmt.Println(boxStyle.Render(content))
 }
 
-// PrintGoodbye prints a farewell message
+// PrintGoodbye prints a clean Minimalist Studio farewell line.
 func PrintGoodbye() {
 	style := lipgloss.NewStyle().
-		Foreground(ColorPrimary).
-		Bold(true).
-		Italic(true).
+		Foreground(RoleColor(RoleTextMuted)).
 		MarginTop(1)
-		
-	fmt.Println(style.Render("✦ End of line. Safe travels in Microgravity 🌌"))
+
+	fmt.Println(style.Render("─ End of session · Microgravity"))
 }
 

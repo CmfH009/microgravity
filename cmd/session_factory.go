@@ -53,6 +53,8 @@ type SessionOptions struct {
 	Cwd              string
 	MaxParallel      int
 	DryRun           bool
+	ExplicitModel    bool
+	ExplicitBaseURL  bool
 }
 
 // BuildEngineSession instantiates a fully equipped engine.Session with native tools,
@@ -77,6 +79,10 @@ func BuildEngineSession(ctx context.Context, opts SessionOptions) (*engine.Sessi
 		OpenAIModel:      opts.OpenAIModel,
 		ExplicitProvider: opts.ExplicitProvider,
 	})
+	if resolved.RoutingMode == router.ModeLocalOnly && !opts.ExplicitBaseURL {
+		disc := router.DiscoverLocalModels(ctx, router.DefaultDiscoveryEndpoints(opts.OllamaBaseURL))
+		resolved = router.ApplyLocalDiscovery(resolved, disc, opts.ExplicitModel)
+	}
 	opts.RoutingMode = string(resolved.RoutingMode)
 	opts.ExplicitProvider = resolved.ExplicitProvider
 	opts.ActiveModel = resolved.ActiveModel

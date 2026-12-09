@@ -147,51 +147,44 @@ func PrintHeader(text string) string {
 	style := lipgloss.NewStyle().
 		Foreground(RoleColor(RoleBrand)).
 		Bold(true).
-		Border(lipgloss.DoubleBorder()).
-		BorderForeground(RoleColor(RoleAccent)).
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(RoleColor(RoleBorder)).
 		Padding(0, 2)
-	return style.Render(text)
+	return style.Render(strings.TrimSpace(text))
 }
 
 func PrintSeparator() string {
 	return lipgloss.NewStyle().
 		Foreground(RoleColor(RoleSeparator)).
-		Render("━━━━━━━ ✦ ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ ✦ ━━━━━━━")
+		Render(strings.Repeat("─", 64))
 }
 
 func PrintAgentPrefix() string {
 	style := lipgloss.NewStyle().
-		Foreground(lipgloss.Color("15")).
-		Background(RoleColor(RolePrimary)).
-		Bold(true).
-		Padding(0, 1)
-	return style.Render("🤖 MICROGRAVITY") + " "
+		Foreground(RoleColor(RolePrimary)).
+		Bold(true)
+	return style.Render("◆ MICROGRAVITY") + " "
 }
 
 func PrintUserPrefix() string {
 	style := lipgloss.NewStyle().
-		Foreground(lipgloss.Color("15")).
-		Background(RoleColor(RoleSuccess)).
-		Bold(true).
-		Padding(0, 1)
-	return style.Render("👤 YOU") + " "
+		Foreground(RoleColor(RoleText)).
+		Bold(true)
+	return style.Render("› YOU") + " "
 }
 
 func PrintSystemInfo(text string) string {
 	badge := lipgloss.NewStyle().
-		Foreground(lipgloss.Color("15")).
-		Background(RoleColor(RoleSeparator)).
+		Foreground(RoleColor(RolePrimary)).
 		Bold(true).
-		Padding(0, 1).
-		Render("ℹ SYS")
+		Render("● SYS")
 	infoStyle := lipgloss.NewStyle().
-		Foreground(RoleColor(RoleTextMuted)).
-		Italic(true)
+		Foreground(RoleColor(RoleTextMuted))
 	return fmt.Sprintf("%s %s", badge, infoStyle.Render(text))
 }
 
 func PrintToolTitle(text string) string {
-	return lipgloss.NewStyle().Foreground(RoleColor(RoleHighlight)).Bold(true).Render("⚙️  " + text)
+	return lipgloss.NewStyle().Foreground(RoleColor(RolePrimary)).Bold(true).Render("› " + text)
 }
 
 func PrintError(err error) string {
@@ -202,7 +195,7 @@ func PrintError(err error) string {
 		Border(lipgloss.RoundedBorder()).
 		BorderForeground(errColor).
 		Padding(0, 1)
-	return style.Render("✖  ERROR: " + err.Error())
+	return style.Render("× ERROR: " + err.Error())
 }
 
 func RenderMainMenu() string {

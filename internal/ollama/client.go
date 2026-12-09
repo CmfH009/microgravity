@@ -133,6 +133,7 @@ type GenerateResult = router.GenerateResult
 type ChatMessage struct {
 	Role      string           `json:"role"`
 	Content   string           `json:"content"`
+	Thinking  string           `json:"thinking,omitempty"`
 	Images    []string         `json:"images,omitempty"`
 	ToolCalls []OllamaToolCall `json:"tool_calls,omitempty"`
 }
@@ -272,6 +273,15 @@ func (c *Client) GenerateWithTools(ctx context.Context, model, prompt string, im
 	chunks := 0
 	validChunks := 0
 	receivedDone := false
+	inThinking := false
+
+	closeThinking := func() {
+		if inThinking {
+			fmt.Fprint(out, "</think>\n")
+			fullResponse.WriteString("</think>\n")
+			inThinking = false
+		}
+	}
 
 	for scanner.Scan() {
 		if err := ctx.Err(); err != nil {
@@ -296,12 +306,27 @@ func (c *Client) GenerateWithTools(ctx context.Context, model, prompt string, im
 		if validChunks == 1 && EnableDebug {
 			fmt.Printf("[DEBUG] First chunk successfully parsed\n")
 		}
+		if genResp.Message.Thinking != "" {
+			if !inThinking {
+				fmt.Fprint(out, "<think>")
+				fullResponse.WriteString("<think>")
+				inThinking = true
+			}
+			fmt.Fprint(out, genResp.Message.Thinking)
+			fullResponse.WriteString(genResp.Message.Thinking)
+		}
 		content := genResp.Message.Content
 		if content == "" && genResp.Response != "" {
 			content = genResp.Response
 		}
-		fmt.Fprint(out, content)
-		fullResponse.WriteString(content)
+		if content != "" {
+			closeThinking()
+			fmt.Fprint(out, content)
+			fullResponse.WriteString(content)
+		}
+		if len(genResp.Message.ToolCalls) > 0 {
+			closeThinking()
+		}
 
 		for _, tc := range genResp.Message.ToolCalls {
 			name := tc.Function.Name
@@ -391,6 +416,7 @@ func (c *Client) GenerateWithTools(ctx context.Context, model, prompt string, im
 	if !receivedDone {
 		return nil, fmt.Errorf("ollama stream ended prematurely without done=true: %w", io.ErrUnexpectedEOF)
 	}
+	closeThinking()
 
 	fmt.Fprintln(out) // Print final newline
 

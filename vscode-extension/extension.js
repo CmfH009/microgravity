@@ -297,12 +297,12 @@ function getHudHtml() {
   <div class="card">
     <div class="card-title">🛰️ Model & Mesh Endpoints</div>
     <div class="info-row">
-      <span class="info-label">Local Model</span>
-      <span class="info-val">gemma2:2b (Ollama :11434)</span>
+      <span class="info-label">Local Models</span>
+      <span class="info-val">Auto-discovered (Ollama :11434 / Magnitude :10100 / NVMe :11435)</span>
     </div>
     <div class="info-row">
-      <span class="info-label">Cloud Model</span>
-      <span class="info-val">gemini-2.5-flash / gemma-2-9b</span>
+      <span class="info-label">Routing Mode</span>
+      <span class="info-val">Local-Only (Zero Cloud Tokens)</span>
     </div>
     <div class="info-row">
       <span class="info-label">API Serve Port</span>

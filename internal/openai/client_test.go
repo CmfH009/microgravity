@@ -35,8 +35,8 @@ func TestOpenAI_DefaultClientHasResponseHeaderTimeout(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected *http.Transport, got %T", c.HTTPClient.Transport)
 	}
-	if tr.ResponseHeaderTimeout <= 0 {
-		t.Fatalf("expected ResponseHeaderTimeout > 0, got %v", tr.ResponseHeaderTimeout)
+	if tr.ResponseHeaderTimeout < 3*time.Minute {
+		t.Fatalf("expected ResponseHeaderTimeout >= 3m for local cold-load/prefill, got %v", tr.ResponseHeaderTimeout)
 	}
 }
 
@@ -114,6 +114,38 @@ func TestOpenAI_StreamingTextAndAuthAndSystemPrompt(t *testing.T) {
 	}
 	if len(gotReq.Messages) != 2 || gotReq.Messages[0].Role != "system" || gotReq.Messages[1].Role != "user" {
 		t.Fatalf("expected system + user messages, got %+v", gotReq.Messages)
+	}
+}
+
+func TestOpenAI_StreamingReasoningContentWrappedInThinkTags(t *testing.T) {
+	isolateOpenAITestEnv(t)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		chunks := []string{
+			`data: {"choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"Step 1. "}}]}`,
+			`data: {"choices":[{"index":0,"delta":{"reasoning_content":"Check date."}}]}`,
+			`data: {"choices":[{"index":0,"delta":{"content":"Today is Tuesday."}}]}`,
+			`data: [DONE]`,
+		}
+		for _, c := range chunks {
+			_, _ = w.Write([]byte(c + "\n\n"))
+		}
+	}))
+	defer srv.Close()
+
+	client := NewClient(srv.URL+"/v1", "")
+	var out bytes.Buffer
+	res, err := client.GenerateWithTools(context.Background(), "gemma4:e2b", "What day is it?", nil, nil, &out)
+	if err != nil {
+		t.Fatalf("GenerateWithTools failed: %v", err)
+	}
+	want := "<think>Step 1. Check date.</think>\nToday is Tuesday."
+	if res.Text != want {
+		t.Fatalf("res.Text = %q, want %q", res.Text, want)
+	}
+	if !strings.Contains(out.String(), "<think>Step 1. Check date.</think>") {
+		t.Fatalf("expected streamed output to contain wrapped reasoning, got %q", out.String())
 	}
 }
 

@@ -210,6 +210,28 @@ func SetActiveModel(modelID string) error {
 	return SaveConfig(cfg)
 }
 
+// SetLocalModelSelection persists the active local model alongside its OpenAI-compatible
+// backend URL/model (for Magnitude, llama.cpp NVMe, or LM Studio) or clears those fields
+// when switching back to Ollama.
+func SetLocalModelSelection(modelID, openAIBaseURL, openAIModel string) error {
+	cfg, err := LoadConfig()
+	if err != nil {
+		cfg = &Config{}
+	}
+	cfg.ActiveModel = strings.TrimSpace(modelID)
+	cfg.OpenAIBaseURL = strings.TrimSpace(openAIBaseURL)
+	if cfg.OpenAIBaseURL != "" {
+		if strings.TrimSpace(openAIModel) != "" {
+			cfg.OpenAIModel = strings.TrimSpace(openAIModel)
+		} else {
+			cfg.OpenAIModel = cfg.ActiveModel
+		}
+	} else {
+		cfg.OpenAIModel = ""
+	}
+	return SaveConfig(cfg)
+}
+
 func normalizeRoutingMode(mode string) (string, bool) {
 	switch strings.ToLower(strings.TrimSpace(mode)) {
 	case "local-only", "local", "offline":

@@ -79,30 +79,30 @@ func RenderAlerts(text string) string {
 		var icon string
 		switch alertType {
 		case "NOTE":
-			color = ColorCyan
-			icon = "ℹ NOTE"
+			color = RoleColor(RolePrimary)
+			icon = "● NOTE"
 		case "TIP":
-			color = ColorMint
-			icon = "💡 TIP"
+			color = RoleColor(RoleSuccess)
+			icon = "◆ TIP"
 		case "IMPORTANT":
-			color = ColorPurple
-			icon = "❗ IMPORTANT"
+			color = RoleColor(RolePrimary)
+			icon = "◆ IMPORTANT"
 		case "WARNING":
-			color = ColorGold
-			icon = "⚠️ WARNING"
+			color = RoleColor(RoleHighlight)
+			icon = "▲ WARNING"
 		case "CAUTION":
-			color = ColorCrimson
-			icon = "🛑 CAUTION"
+			color = RoleColor(RoleError)
+			icon = "× CAUTION"
 		default:
-			color = ColorSlate
+			color = RoleColor(RoleSystem)
 			icon = alertType
 		}
 
 		style := lipgloss.NewStyle().
 			Border(lipgloss.RoundedBorder()).
-			BorderForeground(color).
+			BorderForeground(RoleColor(RoleBorder)).
 			Padding(0, 1).
-			Foreground(lipgloss.Color("255"))
+			Foreground(RoleColor(RoleText))
 
 		titleStyle := lipgloss.NewStyle().Foreground(color).Bold(true)
 		return style.Render(fmt.Sprintf("%s: %s", titleStyle.Render(icon), body)) + "\n"

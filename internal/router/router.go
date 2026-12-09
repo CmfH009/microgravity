@@ -36,7 +36,7 @@ const (
 	ProviderOpenAI = "openai"
 	ProviderCloud  = "cloud"
 
-	DefaultLocalModel = "gemma:2b"
+	DefaultLocalModel = "gemma4:e2b"
 	DefaultCloudModel = "gemini-3.6-flash"
 )
 
@@ -263,7 +263,7 @@ func ResolveRoutingMode(cfg *config.Config, localFlag bool, routingModeFlag stri
 	if cfg != nil && strings.TrimSpace(cfg.RoutingMode) != "" {
 		return NormalizeRoutingMode(cfg.RoutingMode)
 	}
-	return ModeHybrid
+	return ModeLocalOnly
 }
 
 // ResolveOpenAIBaseURL resolves the OpenAI-compatible endpoint URL from flag, MG_OPENAI_BASE_URL, or config.
@@ -364,7 +364,11 @@ func ResolveConfig(in ConfigInput) ResolvedConfig {
 		localFast = localModel
 	}
 	if activeModel == "" {
-		activeModel = cloudModel
+		if routingMode == ModeLocalOnly {
+			activeModel = localModel
+		} else {
+			activeModel = cloudModel
+		}
 	}
 
 	openAIModel := strings.TrimSpace(in.OpenAIModel)
@@ -466,17 +470,17 @@ func (r *Router) memUsage() (float64, error) {
 }
 
 // NormalizeRoutingMode canonicalizes a raw routing mode string into a valid RoutingMode,
-// defaulting to ModeHybrid for empty or unrecognized inputs.
+// defaulting to ModeLocalOnly for empty or unrecognized inputs so Microgravity stays local-first.
 func NormalizeRoutingMode(raw string) RoutingMode {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "local-only", "local", "offline":
+	case "local-only", "local", "offline", "":
 		return ModeLocalOnly
 	case "cloud-only", "cloud":
 		return ModeCloudOnly
-	case "hybrid", "auto", "":
+	case "hybrid", "auto":
 		return ModeHybrid
 	default:
-		return ModeHybrid
+		return ModeLocalOnly
 	}
 }
 
@@ -669,7 +673,11 @@ func (r *Router) Plan(prompt string, policy RoutePolicy) RoutePlan {
 	}
 	activeModel := strings.TrimSpace(policy.ActiveModel)
 	if activeModel == "" {
-		activeModel = cloudModel
+		if mode == ModeLocalOnly {
+			activeModel = localModel
+		} else {
+			activeModel = cloudModel
+		}
 	}
 
 	decision := r.SelectRoute(prompt, mode, effectiveFast, localHeavy, activeModel)

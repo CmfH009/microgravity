@@ -11,6 +11,7 @@ import (
 
 	"github.com/CmfH009/microgravity/internal/huggingface"
 	"github.com/CmfH009/microgravity/internal/ollama"
+	"github.com/CmfH009/microgravity/internal/router"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/shirou/gopsutil/v3/mem"
 )
@@ -674,6 +675,29 @@ func (s *Scanner) Scan(ctx context.Context) ([]ModelInfo, error) {
 				ContextWindow: safeContextWindow(name),
 			})
 		}
+	}
+
+	// Dynamically probe Magnitude (:10100), llama.cpp NVMe (:11435), and LM Studio (:1234).
+	extraEps := router.DefaultDiscoveryEndpoints("")
+	extraEps.OllamaURL = ""
+	extraDisc := router.DiscoverLocalModels(ctx, extraEps)
+	for _, dm := range extraDisc.Models {
+		if dm.ID == "" || knownIDs[dm.ID] {
+			continue
+		}
+		knownIDs[dm.ID] = true
+		knownModels = append(knownModels, ModelInfo{
+			ID:            dm.ID,
+			Name:          dm.Name,
+			Provider:      dm.Backend,
+			Tier:          "LOCAL",
+			Category:      customModelsCategory,
+			Description:   fmt.Sprintf("Discovered live local model on %s (%s).", dm.Backend, dm.BaseURL),
+			Offline:       true,
+			Status:        "Downloaded (Ready Offline)",
+			MinRAMGB:      0.0,
+			ContextWindow: safeContextWindow(dm.ID),
+		})
 	}
 
 	// Dynamically scan LocalModelsDir for downloaded .gguf files.

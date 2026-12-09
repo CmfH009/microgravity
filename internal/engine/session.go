@@ -118,6 +118,7 @@ type Session struct {
 	ActivePlan    *plan.Plan
 	TrajLogger    *trajectory.Logger
 	OllamaClient  *ollama.Client
+	onStateChange func(ExecutionState)
 	OpenAIClient  *openai.Client
 	CloudClient   *cloud.Client
 	Router        *router.Router
@@ -312,13 +313,28 @@ func (s *Session) GetState() ExecutionState {
 	return s.State
 }
 
+// SetOnStateChange registers a callback fired whenever the session execution state changes.
+func (s *Session) SetOnStateChange(fn func(ExecutionState)) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.onStateChange = fn
+	s.mu.Unlock()
+}
+
 // SetState updates the execution state thread-safely and publishes state transitions.
 func (s *Session) SetState(st ExecutionState) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.State = st
-	if s.Config.EventBus != nil {
-		s.Config.EventBus.Publish("session:state", string(st))
+	eb := s.Config.EventBus
+	cb := s.onStateChange
+	s.mu.Unlock()
+	if eb != nil {
+		eb.Publish("session:state", string(st))
+	}
+	if cb != nil {
+		cb(st)
 	}
 }
 
@@ -404,6 +420,53 @@ func (s *Session) IsLocalRoute() bool {
 	}
 	p := s.RoutePolicy()
 	return router.IsLocalRoute(p.ExplicitProvider, string(p.RoutingMode), p.OpenAIBaseURL, p.ActiveModel, p.LocalModel)
+}
+
+// SwitchLocalModel atomically switches the session's active local model, backend endpoint,
+// and router provider clients (Ollama vs OpenAI-compatible Magnitude / llama.cpp NVMe / LM Studio).
+func (s *Session) SwitchLocalModel(m router.DiscoveredModel) {
+	if s == nil || strings.TrimSpace(m.ID) == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if router.NormalizeRoutingMode(s.Config.RoutingMode) == router.ModeCloudOnly {
+		s.Config.RoutingMode = string(router.ModeLocalOnly)
+	}
+
+	s.Config.ActiveModel = m.ID
+	s.Config.LocalModelName = m.ID
+	s.Config.LocalFastModel = m.ID
+	s.Config.LocalHeavyModel = m.ID
+
+	if m.Provider == router.ProviderOpenAI || (m.Backend != "" && m.Backend != "ollama" && strings.TrimSpace(m.BaseURL) != "") {
+		s.Config.ExplicitProvider = router.ProviderOpenAI
+		s.Config.OpenAIBaseURL = strings.TrimSpace(m.BaseURL)
+		s.Config.OpenAIModel = m.ID
+		client := openai.NewClient(s.Config.OpenAIBaseURL, s.Config.OpenAIAPIKey)
+		s.OpenAIClient = client
+		if s.Router != nil {
+			provs := s.Router.GetProviders()
+			provs.OpenAI = client
+			s.Router.SetProviders(provs)
+		}
+		return
+	}
+
+	s.Config.ExplicitProvider = router.ProviderOllama
+	s.Config.OpenAIBaseURL = ""
+	s.Config.OpenAIModel = ""
+	if base := strings.TrimSpace(m.BaseURL); base != "" && base != s.Config.OllamaBaseURL {
+		s.Config.OllamaBaseURL = base
+		client := ollama.NewClient(base)
+		s.OllamaClient = client
+		if s.Router != nil {
+			provs := s.Router.GetProviders()
+			provs.Ollama = client
+			s.Router.SetProviders(provs)
+		}
+	}
 }
 
 func cloneMessage(m Message) Message {
@@ -621,4 +684,120 @@ func (s *Session) BuildSystemPrompt() string {
 	}
 
 	return sb.String()
+}
+
+// BuildLocalSystemPrompt constructs a compact system prompt tailored for local CPU/RAM
+// inference backends (Ollama, Magnitude, llama.cpp NVMe, LM Studio) so prompt prefill
+// stays fast and never triggers multi-minute prefill stalls.
+func (s *Session) BuildLocalSystemPrompt(selectedTools []mcp.Tool) string {
+	s.mu.RLock()
+	configuredCoreMem := s.Config.CoreMemory
+	s.mu.RUnlock()
+
+	coreMem := resolveLettaCoreMemory(configuredCoreMem)
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	var sb strings.Builder
+	sb.WriteString(fmt.Sprintf("Current System Date and Time: %s\n", time.Now().Format("Monday, January 2, 2006 15:04:05 MST")))
+	sb.WriteString("System: You are Microgravity, a concise local engineering assistant.\n")
+
+	if s.Config.CavemanLevel != "" && s.Config.CavemanLevel != "off" {
+		sb.WriteString(fmt.Sprintf("[CAVEMAN MODE - %s]: Respond terse, high density, exact code.\n", s.Config.CavemanLevel))
+	}
+	if s.Config.Mode == "plan" {
+		sb.WriteString("[PLAN MODE]: Provide a concise step-by-step plan before modifying files.\n")
+	}
+
+	if s.Config.LoadedRules != nil {
+		if formatted := strings.TrimSpace(s.Config.LoadedRules.FormatForSystemPrompt()); formatted != "" {
+			if len(formatted) > 1200 {
+				formatted = formatted[:1200] + "\n...[truncated for local context budget]"
+			}
+			sb.WriteString("\n" + formatted + "\n")
+		}
+	}
+
+	if trimmedMem := strings.TrimSpace(coreMem); trimmedMem != "" {
+		if len(trimmedMem) > 1000 {
+			trimmedMem = trimmedMem[:1000] + "\n..."
+		}
+		sb.WriteString("\n" + trimmedMem + "\n")
+	}
+
+	if len(selectedTools) > 0 {
+		sb.WriteString("\nAvailable tools:\n")
+		for _, t := range selectedTools {
+			desc := strings.ReplaceAll(strings.TrimSpace(t.Description), "\n", " ")
+			if len(desc) > 100 {
+				desc = desc[:97] + "..."
+			}
+			sb.WriteString(fmt.Sprintf("- %s: %s\n", t.Name, desc))
+		}
+	}
+
+	return sb.String()
+}
+
+var coreLocalToolNames = map[string]int{
+	"get_current_time": 100,
+	"read_file":        95,
+	"list_dir":         90,
+	"write_file":       85,
+	"edit_file":        85,
+	"search_files":     80,
+	"grep_search":      80,
+	"run_command":      75,
+	"git_status":       70,
+	"git_diff":         70,
+	"search_web":       65,
+	"fetch_url":        60,
+}
+
+// selectToolsForLocalTurn bounds the tool schema list sent to local OpenAI/Ollama endpoints
+// so models running on CPU do not stall prefilling 50+ redundant JSON schemas.
+func selectToolsForLocalTurn(userInput string, allTools []mcp.Tool) []mcp.Tool {
+	const maxLocalTools = 10
+	if len(allTools) <= maxLocalTools {
+		return allTools
+	}
+
+	lowerInput := strings.ToLower(userInput)
+	type scoredTool struct {
+		tool  mcp.Tool
+		score int
+		idx   int
+	}
+	scored := make([]scoredTool, 0, len(allTools))
+	for i, t := range allTools {
+		sc := coreLocalToolNames[strings.ToLower(t.Name)]
+		lowerName := strings.ToLower(t.Name)
+		if strings.Contains(lowerInput, lowerName) {
+			sc += 200
+		}
+		for _, token := range strings.Fields(lowerInput) {
+			if len(token) >= 4 && strings.Contains(lowerName, token) {
+				sc += 40
+			}
+		}
+		scored = append(scored, scoredTool{tool: t, score: sc, idx: i})
+	}
+
+	// Partial selection sort for top maxLocalTools preserving stable order on ties.
+	for i := 0; i < maxLocalTools; i++ {
+		best := i
+		for j := i + 1; j < len(scored); j++ {
+			if scored[j].score > scored[best].score || (scored[j].score == scored[best].score && scored[j].idx < scored[best].idx) {
+				best = j
+			}
+		}
+		scored[i], scored[best] = scored[best], scored[i]
+	}
+
+	out := make([]mcp.Tool, 0, maxLocalTools)
+	for i := 0; i < maxLocalTools; i++ {
+		out = append(out, scored[i].tool)
+	}
+	return out
 }

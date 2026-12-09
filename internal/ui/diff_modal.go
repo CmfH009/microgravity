@@ -320,21 +320,19 @@ func RenderDiffApprovalModal(toolName, filePath, oldContent, newContent string, 
 
 	titleStyle := lipgloss.NewStyle().Foreground(RoleColor(RoleHighlight)).Bold(true)
 	toolBadge := lipgloss.NewStyle().
-		Foreground(lipgloss.Color("15")).
-		Background(RoleColor(RoleAccent)).
+		Foreground(RoleColor(RolePrimary)).
 		Bold(true).
-		Padding(0, 1).
-		Render(toolName)
-	fileStyle := lipgloss.NewStyle().Foreground(RoleColor(RolePrimary)).Bold(true)
+		Render("[" + toolName + "]")
+	fileStyle := lipgloss.NewStyle().Foreground(RoleColor(RoleText)).Bold(true)
 
 	addStyle := lipgloss.NewStyle().Foreground(RoleColor(RoleSuccess))
 	delStyle := lipgloss.NewStyle().Foreground(RoleColor(RoleError))
 	hunkStyle := lipgloss.NewStyle().Foreground(RoleColor(RolePrimary)).Bold(true)
 	ctxStyle := lipgloss.NewStyle().Foreground(RoleColor(RoleTextMuted))
-	footerStyle := lipgloss.NewStyle().Foreground(RoleColor(RoleHighlight)).Bold(true)
+	footerStyle := lipgloss.NewStyle().Foreground(RoleColor(RoleText)).Bold(true)
 
 	var sb strings.Builder
-	sb.WriteString(titleStyle.Render("🔐 TOOL APPROVAL REQUIRED") + "  " + toolBadge + "\n")
+	sb.WriteString(titleStyle.Render("◆ TOOL APPROVAL REQUIRED") + "  " + toolBadge + "\n")
 	if filePath != "" {
 		sb.WriteString(ctxStyle.Render("Target: ") + fileStyle.Render(truncateLineRunes(filePath, innerWidth-8)) + "\n")
 	}
