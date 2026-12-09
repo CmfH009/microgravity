@@ -102,6 +102,25 @@ func TestRootCmd_DefaultsToBubbleTeaTUIAndPreservesChatAndPrint(t *testing.T) {
 	chatSub, _, err := rootCmd.Find([]string{"chat"})
 	require.NoError(t, err)
 	assert.Equal(t, "chat", chatSub.Name())
+
+	// 6. --prompt-file reads UTF-8 prompt content from disk and invokes print mode
+	origPromptFile := rootPromptFile
+	t.Cleanup(func() { rootPromptFile = origPromptFile })
+	promptFilePath := filepath.Join(t.TempDir(), "ticket.md")
+	require.NoError(t, os.WriteFile(promptFilePath, []byte("Fix the auth bug in server.go\nLine 2 details"), 0644))
+	rootPromptFile = promptFilePath
+	rootCmd.Run(rootCmd, nil)
+	assert.Equal(t, 2, tuiCalls, "--prompt-file must invoke print mode, not TUI")
+	require.GreaterOrEqual(t, len(printCalls), 3)
+	assert.Equal(t, "Fix the auth bug in server.go\nLine 2 details", printCalls[len(printCalls)-1])
+
+	// 7. --prompt-file combined with -p prepends instruction and appends file body
+	rootPrint = "Execute strictly:"
+	rootCmd.Run(rootCmd, nil)
+	assert.Contains(t, printCalls[len(printCalls)-1], "Execute strictly:")
+	assert.Contains(t, printCalls[len(printCalls)-1], "Fix the auth bug in server.go")
+	rootPrint = ""
+	rootPromptFile = ""
 }
 
 func TestTUI_CompactWelcomeScreen(t *testing.T) {

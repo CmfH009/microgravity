@@ -35,6 +35,7 @@ var (
 	rootModel             string
 	rootNewProject        bool
 	rootPrint             string
+	rootPromptFile        string
 	rootPrintTimeout      time.Duration
 	rootProject           string
 	rootSandbox           bool
@@ -133,6 +134,19 @@ Use 'mg chat' for the lightweight prompt fallback, or '-p' / positional args for
 		targetPrompt := rootPrint
 		if targetPrompt == "" && len(args) > 0 {
 			targetPrompt = strings.Join(args, " ")
+		}
+		if strings.TrimSpace(rootPromptFile) != "" {
+			fileBytes, readErr := os.ReadFile(strings.TrimSpace(rootPromptFile))
+			if readErr != nil {
+				fmt.Fprintf(os.Stderr, "%s\n", ui.PrintError(fmt.Errorf("failed to read --prompt-file %q: %w", rootPromptFile, readErr)))
+				os.Exit(1)
+			}
+			filePrompt := strings.TrimSpace(string(fileBytes))
+			if targetPrompt != "" && filePrompt != "" {
+				targetPrompt = targetPrompt + "\n\n" + filePrompt
+			} else if filePrompt != "" {
+				targetPrompt = filePrompt
+			}
 		}
 
 		if targetPrompt != "" || rootInputFormat == "stream-json" {
@@ -359,6 +373,7 @@ func init() {
 	rootCmd.Flags().BoolVar(&rootNewProject, "new-project", false, "Create a new project for this session")
 	rootCmd.Flags().StringVarP(&rootPrint, "print", "p", "", "Run a single prompt non-interactively and print the response")
 	rootCmd.Flags().StringVar(&rootPrint, "prompt", "", "Alias for --print")
+	rootCmd.Flags().StringVar(&rootPromptFile, "prompt-file", "", "Read prompt text from a UTF-8 file (bypasses Windows command-line length limits)")
 	rootCmd.Flags().DurationVar(&rootPrintTimeout, "print-timeout", 5*time.Minute, "Timeout for print mode wait")
 	rootCmd.Flags().StringVar(&rootProject, "project", "", "Project ID or project name for the current CLI session")
 	rootCmd.PersistentFlags().BoolVar(&rootSandbox, "sandbox", false, "Run in a sandbox with terminal restrictions enabled")
