@@ -108,26 +108,17 @@ var chatCmd = &cobra.Command{
 		cloudModel = resolved.CloudModel
 
 		opts := SessionOptions{
-			SessionName:      sessionName,
-			ActiveModel:      resolved.ActiveModel,
-			LocalModelName:   resolved.LocalModel,
-			CloudModelName:   resolved.CloudModel,
-			OllamaBaseURL:    baseURL,
-			ExplicitProvider: resolved.ExplicitProvider,
-			RoutingMode:      string(resolved.RoutingMode),
-			LocalFastModel:   resolved.LocalFastModel,
-			LocalHeavyModel:  resolved.LocalHeavyModel,
-			OpenAIBaseURL:    resolved.OpenAIBaseURL,
-			OpenAIAPIKey:     resolved.OpenAIAPIKey,
-			OpenAIModel:      resolved.OpenAIModel,
-			MCPServers:       mcpServers,
-			NotifyChan:       notifyChan,
-			AddDirs:          rootAddDirs,
-			Sandbox:          rootSandbox,
-			DryRun:           rootDryRun,
-			ExplicitModel:    strings.TrimSpace(rootModel) != "" || cmd.Flags().Changed("model"),
-			ExplicitBaseURL:  strings.TrimSpace(rootBaseURL) != "",
+			SessionName:     sessionName,
+			OllamaBaseURL:   baseURL,
+			MCPServers:      mcpServers,
+			NotifyChan:      notifyChan,
+			AddDirs:         rootAddDirs,
+			Sandbox:         rootSandbox,
+			DryRun:          rootDryRun,
+			ExplicitModel:   strings.TrimSpace(rootModel) != "" || cmd.Flags().Changed("model"),
+			ExplicitBaseURL: strings.TrimSpace(rootBaseURL) != "",
 		}
+		opts.ApplyResolvedConfig(resolved)
 
 		sess, cleanup, err := BuildEngineSession(ctx, opts)
 		if err != nil {

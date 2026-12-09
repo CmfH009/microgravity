@@ -57,6 +57,23 @@ type SessionOptions struct {
 	ExplicitBaseURL  bool
 }
 
+// ApplyResolvedConfig copies canonical routing fields from resolved into opts.
+func (opts *SessionOptions) ApplyResolvedConfig(resolved router.ResolvedConfig) {
+	if opts == nil {
+		return
+	}
+	opts.RoutingMode = string(resolved.RoutingMode)
+	opts.ExplicitProvider = resolved.ExplicitProvider
+	opts.ActiveModel = resolved.ActiveModel
+	opts.LocalModelName = resolved.LocalModel
+	opts.CloudModelName = resolved.CloudModel
+	opts.LocalFastModel = resolved.LocalFastModel
+	opts.LocalHeavyModel = resolved.LocalHeavyModel
+	opts.OpenAIBaseURL = resolved.OpenAIBaseURL
+	opts.OpenAIAPIKey = resolved.OpenAIAPIKey
+	opts.OpenAIModel = resolved.OpenAIModel
+}
+
 // BuildEngineSession instantiates a fully equipped engine.Session with native tools,
 // MCP servers, git, sandbox, and skills registered.
 func BuildEngineSession(ctx context.Context, opts SessionOptions) (*engine.Session, func(), error) {
@@ -83,16 +100,7 @@ func BuildEngineSession(ctx context.Context, opts SessionOptions) (*engine.Sessi
 		disc := router.DiscoverLocalModels(ctx, router.DefaultDiscoveryEndpoints(opts.OllamaBaseURL))
 		resolved = router.ApplyLocalDiscovery(resolved, disc, opts.ExplicitModel)
 	}
-	opts.RoutingMode = string(resolved.RoutingMode)
-	opts.ExplicitProvider = resolved.ExplicitProvider
-	opts.ActiveModel = resolved.ActiveModel
-	opts.LocalModelName = resolved.LocalModel
-	opts.CloudModelName = resolved.CloudModel
-	opts.LocalFastModel = resolved.LocalFastModel
-	opts.LocalHeavyModel = resolved.LocalHeavyModel
-	opts.OpenAIBaseURL = resolved.OpenAIBaseURL
-	opts.OpenAIAPIKey = resolved.OpenAIAPIKey
-	opts.OpenAIModel = resolved.OpenAIModel
+	opts.ApplyResolvedConfig(resolved)
 
 	mcpClients := make([]*mcp.Client, 0)
 	mcpRouter := make(map[string]*mcp.Client)

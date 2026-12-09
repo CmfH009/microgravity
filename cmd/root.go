@@ -52,34 +52,14 @@ var (
 	printModeRunner      = executePrintMode
 )
 
-func resolveRoutingMode(cfg *config.Config, localFlag bool, routingModeFlag string) string {
-	return string(router.ResolveRoutingMode(cfg, localFlag, routingModeFlag))
-}
-
-func resolveOpenAIBaseURL(cfg *config.Config, baseURLFlag string) string {
-	return router.ResolveOpenAIBaseURL(cfg, baseURLFlag)
-}
-
-func resolveOpenAIAPIKey(cfg *config.Config) string {
-	return router.ResolveOpenAIAPIKey(cfg, "")
-}
-
-func resolveLocalTierModels(cfg *config.Config, fastFlag, heavyFlag, fallbackLocal string) (string, string) {
-	return router.ResolveLocalTierModels(cfg, fastFlag, heavyFlag, fallbackLocal)
-}
-
 func shouldSkipCloudAuth(cfg *config.Config, localFlag bool, routingModeFlag, baseURLFlag string) bool {
 	return router.ResolveConfig(router.ConfigInput{
-		Config:      cfg,
-		LocalFlag:   localFlag,
-		RoutingMode: routingModeFlag,
-		ModelFlag:   rootModel,
+		Config:        cfg,
+		LocalFlag:     localFlag,
+		RoutingMode:   routingModeFlag,
+		ModelFlag:     rootModel,
 		OpenAIBaseURL: baseURLFlag,
 	}).SkipCloudAuth()
-}
-
-func isCloudModelID(modelID string) bool {
-	return router.IsCloudModel(modelID)
 }
 
 var rootCmd = &cobra.Command{
@@ -190,27 +170,18 @@ func executePrintMode(prompt string) {
 	})
 
 	opts := SessionOptions{
-		SessionName:      sessionName,
-		ActiveModel:      resolved.ActiveModel,
-		LocalModelName:   resolved.LocalModel,
-		CloudModelName:   resolved.CloudModel,
-		Mode:             rootMode,
-		Effort:           rootEffort,
-		AutoApprove:      rootDangerouslySkip || true,
-		DisableSlash:     rootDisableSlash,
-		AddDirs:          rootAddDirs,
-		Sandbox:          rootSandbox,
-		DryRun:           rootDryRun,
-		ExplicitProvider: resolved.ExplicitProvider,
-		RoutingMode:      string(resolved.RoutingMode),
-		LocalFastModel:   resolved.LocalFastModel,
-		LocalHeavyModel:  resolved.LocalHeavyModel,
-		OpenAIBaseURL:    resolved.OpenAIBaseURL,
-		OpenAIAPIKey:     resolved.OpenAIAPIKey,
-		OpenAIModel:      resolved.OpenAIModel,
-		ExplicitModel:    strings.TrimSpace(rootModel) != "",
-		ExplicitBaseURL:  strings.TrimSpace(rootBaseURL) != "",
+		SessionName:     sessionName,
+		Mode:            rootMode,
+		Effort:          rootEffort,
+		AutoApprove:     rootDangerouslySkip || true,
+		DisableSlash:    rootDisableSlash,
+		AddDirs:         rootAddDirs,
+		Sandbox:         rootSandbox,
+		DryRun:          rootDryRun,
+		ExplicitModel:   strings.TrimSpace(rootModel) != "",
+		ExplicitBaseURL: strings.TrimSpace(rootBaseURL) != "",
 	}
+	opts.ApplyResolvedConfig(resolved)
 
 	sess, cleanup, err := BuildEngineSession(ctx, opts)
 	if err != nil {
