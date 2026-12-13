@@ -15,6 +15,7 @@ import (
 	"github.com/CmfH009/microgravity/internal/git"
 	"github.com/CmfH009/microgravity/internal/memory"
 	"github.com/CmfH009/microgravity/internal/pruner"
+	"github.com/CmfH009/microgravity/internal/router"
 	"github.com/CmfH009/microgravity/internal/rules"
 	"github.com/CmfH009/microgravity/internal/skills"
 	"github.com/CmfH009/microgravity/internal/subagent"
@@ -39,8 +40,9 @@ const (
 	ActionPaste            Action = "paste"
 	ActionCopy             Action = "copy"
 	ActionExport           Action = "export"
-	ActionRefreshGit       Action = "refresh_git"
-	ActionShowBtwModal     Action = "show_btw_modal"
+	ActionRefreshGit         Action = "refresh_git"
+	ActionRefreshLocalModels Action = "refresh_local_models"
+	ActionShowBtwModal       Action = "show_btw_modal"
 )
 
 // Routing mode constants shared across interactive shells.
@@ -144,6 +146,22 @@ type SubagentController interface {
 	Spawn(ctx context.Context, promptTask string) (*subagent.SubagentInfo, error)
 }
 
+// MagnitudeController is the seam for inspecting and starting the local Magnitude server.
+type MagnitudeController interface {
+	Inspect(ctx context.Context) router.MagnitudeStatus
+	Start(ctx context.Context) bool
+}
+
+type defaultMagnitudeController struct{}
+
+func (defaultMagnitudeController) Inspect(ctx context.Context) router.MagnitudeStatus {
+	return router.InspectMagnitude(ctx, "")
+}
+
+func (defaultMagnitudeController) Start(ctx context.Context) bool {
+	return router.EnsureMagnitude(ctx, "")
+}
+
 type defaultSubagentController struct{}
 
 func (defaultSubagentController) List() []*subagent.SubagentInfo {
@@ -175,6 +193,7 @@ type ContextBreakdownInfo struct {
 type Options struct {
 	Config            ConfigStore
 	Subagents         SubagentController
+	Magnitude         MagnitudeController
 	ScanModels        func(ctx context.Context) ([]ModelOption, error)
 	EnsureLocalModel  func(ctx context.Context, modelID string) (downloading bool)
 	GitDiff           func(cwd string) (string, error)
@@ -208,6 +227,9 @@ func NewHandler(sess Session, opts Options) *Handler {
 	}
 	if opts.Subagents == nil {
 		opts.Subagents = defaultSubagentController{}
+	}
+	if opts.Magnitude == nil {
+		opts.Magnitude = defaultMagnitudeController{}
 	}
 	if opts.GitDiff == nil {
 		opts.GitDiff = func(cwd string) (string, error) {
@@ -280,7 +302,8 @@ func (h *Handler) buildCommandTable() map[string]commandFunc {
 			return Result{Handled: true, Title: "Help", Output: HelpText(), Action: ActionHelp}
 		},
 		"/theme":   func(_ context.Context, _, arg string) Result { return h.handleTheme(arg) },
-		"/local":   func(_ context.Context, _, arg string) Result { return h.handleLocal(arg) },
+		"/local":     func(_ context.Context, _, arg string) Result { return h.handleLocal(arg) },
+		"/magnitude": func(ctx context.Context, _, arg string) Result { return h.handleMagnitude(ctx, arg) },
 		"/model":   func(ctx context.Context, _, arg string) Result { return h.handleModel(ctx, arg) },
 		"/caveman": func(_ context.Context, _, arg string) Result { return h.handleCaveman(arg) },
 		"/plan": func(_ context.Context, _, arg string) Result {

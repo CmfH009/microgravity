@@ -25,6 +25,59 @@ type ensureMagnitudeOptions struct {
 
 var ensureMagnitudeMu sync.Mutex
 
+// MagnitudeStatus reports the live reachability, model count, and local binary
+// availability of the bundled Magnitude inference server.
+type MagnitudeStatus struct {
+	BaseURL     string
+	Reachable   bool
+	ModelCount  int
+	BinaryPath  string
+	BinaryFound bool
+}
+
+func resolveMagnitudeBaseURL(baseURL string) string {
+	target := strings.TrimSpace(baseURL)
+	if target == "" {
+		target = strings.TrimSpace(os.Getenv("MG_MAGNITUDE_URL"))
+	}
+	if target == "" {
+		target = DefaultMagnitudeURL
+	}
+	return strings.TrimRight(target, "/")
+}
+
+// InspectMagnitude probes the local Magnitude inference server and checks
+// whether the local Magnitude binary is installed.
+func InspectMagnitude(ctx context.Context, baseURL string) MagnitudeStatus {
+	return inspectMagnitudeWithOptions(ctx, ensureMagnitudeOptions{
+		BaseURL:    resolveMagnitudeBaseURL(baseURL),
+		FindBinary: findMagnitudeBinary,
+	})
+}
+
+func inspectMagnitudeWithOptions(ctx context.Context, opts ensureMagnitudeOptions) MagnitudeStatus {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	baseURL := resolveMagnitudeBaseURL(opts.BaseURL)
+	probeClient := &http.Client{Timeout: 1500 * time.Millisecond}
+	reachable, count := probeMagnitudeHealth(ctx, probeClient, baseURL)
+
+	findBin := opts.FindBinary
+	if findBin == nil {
+		findBin = findMagnitudeBinary
+	}
+	binPath, binFound := findBin()
+
+	return MagnitudeStatus{
+		BaseURL:     baseURL,
+		Reachable:   reachable,
+		ModelCount:  count,
+		BinaryPath:  binPath,
+		BinaryFound: binFound,
+	}
+}
+
 // EnsureMagnitude checks whether the local Magnitude inference server is reachable
 // and serving models. If it is not running and a local Magnitude CLI binary is installed,
 // it launches `magnitude serve` detached in the background and waits briefly for the
@@ -33,14 +86,7 @@ func EnsureMagnitude(ctx context.Context, baseURL string) bool {
 	if testing.Testing() && strings.TrimSpace(os.Getenv("MG_MAGNITUDE_BIN")) == "" {
 		return false
 	}
-	target := strings.TrimSpace(baseURL)
-	if target == "" {
-		target = strings.TrimSpace(os.Getenv("MG_MAGNITUDE_URL"))
-	}
-	if target == "" {
-		target = DefaultMagnitudeURL
-	}
-	target = strings.TrimRight(target, "/")
+	target := resolveMagnitudeBaseURL(baseURL)
 
 	// Only auto-start when targeting the default local Magnitude endpoint (unless explicitly overridden via MG_MAGNITUDE_BIN).
 	if !strings.EqualFold(target, DefaultMagnitudeURL) && strings.TrimSpace(os.Getenv("MG_MAGNITUDE_BIN")) == "" {

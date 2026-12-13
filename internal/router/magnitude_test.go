@@ -151,3 +151,36 @@ func TestEnsureMagnitude_MissingBinaryReturnsFalseQuietly(t *testing.T) {
 		t.Fatalf("expected 0 spawns when binary missing, got %d", spawned.Load())
 	}
 }
+
+func TestInspectMagnitude(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/inference/v1/models" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[{"id":"hf:model-a"},{"id":"hf:model-b"}]}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	online := inspectMagnitudeWithOptions(context.Background(), ensureMagnitudeOptions{
+		BaseURL:    srv.URL + "/inference/v1",
+		FindBinary: func() (string, bool) { return "/fake/magnitude", true },
+	})
+	if !online.Reachable || online.ModelCount != 2 || !online.BinaryFound || online.BinaryPath != "/fake/magnitude" {
+		t.Fatalf("unexpected online status: %+v", online)
+	}
+
+	downSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer downSrv.Close()
+
+	offline := inspectMagnitudeWithOptions(context.Background(), ensureMagnitudeOptions{
+		BaseURL:    downSrv.URL + "/inference/v1",
+		FindBinary: func() (string, bool) { return "", false },
+	})
+	if offline.Reachable || offline.ModelCount != 0 || offline.BinaryFound {
+		t.Fatalf("unexpected offline status: %+v", offline)
+	}
+}

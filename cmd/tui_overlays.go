@@ -196,7 +196,15 @@ func (m *model) renderModelPicker(width, height int) string {
 	var sb strings.Builder
 	title := lipStyle(ui.RolePrimary).Bold(true).Render("◆ LOCAL MODELS")
 	countBadge := lipStyle(ui.RoleTextMuted).Render(fmt.Sprintf("(%d/%d)", len(filtered), len(all)))
-	sb.WriteString(title + "  " + countBadge + "\n")
+	var magBadge string
+	if !m.localModelsLoaded {
+		magBadge = lipStyle(ui.RoleTextMuted).Render("Magnitude: scanning...")
+	} else if magCount := m.discoveredLocal.BackendCounts["magnitude"]; magCount > 0 {
+		magBadge = lipStyle(ui.RoleSuccess).Render(fmt.Sprintf("● Magnitude: online (%d)", magCount))
+	} else {
+		magBadge = lipStyle(ui.RoleTextMuted).Render("○ Magnitude: offline (/magnitude start)")
+	}
+	sb.WriteString(title + "  " + countBadge + "  " + magBadge + "\n")
 
 	filterDisplay := lipStyle(ui.RoleText).Render(m.modelPicker.Filter) + lipgloss.NewStyle().Reverse(true).Render(" ")
 	if m.modelPicker.Filter == "" {

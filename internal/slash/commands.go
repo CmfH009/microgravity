@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/CmfH009/microgravity/internal/router"
 	"github.com/CmfH009/microgravity/internal/skills"
 	"github.com/CmfH009/microgravity/internal/ui"
 )
@@ -791,5 +792,65 @@ func (h *Handler) handleMCP() Result {
 		Handled: true,
 		Title:   "MCP Servers & Extensions",
 		Output:  strings.Join(lines, "\n"),
+	}
+}
+
+func formatMagnitudeStatus(st router.MagnitudeStatus) string {
+	state := "offline"
+	if st.Reachable {
+		state = fmt.Sprintf("online (%d model(s))", st.ModelCount)
+	}
+	binLine := "not found"
+	if st.BinaryFound {
+		binLine = st.BinaryPath
+	}
+	lines := []string{
+		fmt.Sprintf("Magnitude: %s", state),
+		fmt.Sprintf("Endpoint:  %s", st.BaseURL),
+		fmt.Sprintf("Binary:    %s", binLine),
+	}
+	if !st.Reachable && st.BinaryFound {
+		lines = append(lines, "Hint:      run /magnitude start to launch Magnitude and refresh Local Discovery.")
+	}
+	return strings.Join(lines, "\n")
+}
+
+func (h *Handler) handleMagnitude(ctx context.Context, raw string) Result {
+	sub := strings.ToLower(strings.TrimSpace(raw))
+	switch sub {
+	case "", "status":
+		st := h.Opts.Magnitude.Inspect(ctx)
+		return Result{
+			Handled: true,
+			Title:   "Magnitude",
+			Output:  formatMagnitudeStatus(st),
+		}
+	case "start":
+		started := h.Opts.Magnitude.Start(ctx)
+		st := h.Opts.Magnitude.Inspect(ctx)
+		prefix := "Magnitude start attempted."
+		if started || st.Reachable {
+			prefix = "Magnitude is ready. Refreshing Local Discovery..."
+		}
+		return Result{
+			Handled: true,
+			Title:   "Magnitude",
+			Output:  prefix + "\n" + formatMagnitudeStatus(st),
+			Action:  ActionRefreshLocalModels,
+		}
+	case "refresh":
+		st := h.Opts.Magnitude.Inspect(ctx)
+		return Result{
+			Handled: true,
+			Title:   "Magnitude",
+			Output:  "Refreshing Local Discovery...\n" + formatMagnitudeStatus(st),
+			Action:  ActionRefreshLocalModels,
+		}
+	default:
+		return Result{
+			Handled: true,
+			Title:   "Magnitude",
+			Output:  "Usage: /magnitude [status|start|refresh]",
+		}
 	}
 }

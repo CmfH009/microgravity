@@ -50,6 +50,7 @@ func Catalog() []CommandSpec {
 		{Name: "/mcp", Description: "Inspect and manage MCP servers (/mcp list|add|remove)"},
 		{Name: "/rules", Description: "Inspect active project and global rules"},
 		{Name: "/local", Description: "Toggle or set routing mode (/local [on|off|hybrid|local-only|cloud-only|status])"},
+		{Name: "/magnitude", Description: "Inspect, start, or refresh Magnitude local inference server (/magnitude [status|start|refresh])"},
 		{Name: "/theme", Description: "Switch UI theme (/theme [dark|light|auto|tokyo-night|catppuccin|high-contrast])"},
 		{Name: "/swarm", Description: "Toggle split-pane subagent/swarm monitor panel"},
 		{Name: "/session", Description: "Switch or resume a named session (/session <name>)"},

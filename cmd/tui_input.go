@@ -930,6 +930,23 @@ func (m *model) handleInput(text string) (tea.Model, tea.Cmd) {
 				m.syncScroll()
 			}
 			return m, refreshGitStatusCmd(m.cwd())
+
+		case slash.ActionRefreshLocalModels:
+			if res.Output != "" {
+				title := res.Title
+				if title == "" {
+					title = "Magnitude"
+				}
+				m.messages = append(m.messages, uiRenderable{
+					role:    engine.RoleSystem,
+					name:    title,
+					content: res.Output,
+					ts:      m.now(),
+				})
+				m.syncScroll()
+			}
+			m.statusNotice = "Refreshing Local Discovery..."
+			return m, m.refreshLocalModelsCmd()
 		}
 
 		if res.Prompt != "" {

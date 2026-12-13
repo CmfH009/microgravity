@@ -924,5 +924,47 @@ func TestTUI_AtFilePicker_ShiftTabMode_Thought_Images_TaskDrawer_And_Btw(t *test
 	assert.Nil(t, m.btwModal)
 }
 
+func TestStudioTUI_MagnitudeHealthBadgeAndSlashRefresh(t *testing.T) {
+	sess := newTestTUISession(t, "")
+	m := newModel(sess, context.Background())
+	m.Update(tea.WindowSizeMsg{Width: 120, Height: 34})
+	m.discoverModelsFn = func(context.Context) router.LocalDiscovery {
+		return router.LocalDiscovery{
+			BackendCounts: map[string]int{"magnitude": 2},
+		}
+	}
+
+	// Online badge in Model Picker
+	m.Update(localModelsMsg{
+		discovery: router.LocalDiscovery{
+			Models: []router.DiscoveredModel{
+				{ID: "hf:model-a", Name: "Model A", Provider: router.ProviderOpenAI, Backend: "magnitude", BaseURL: "http://127.0.0.1:10100/inference/v1"},
+			},
+			BackendCounts: map[string]int{"magnitude": 1},
+		},
+	})
+	m.modelPicker.Open = true
+	onlineView := m.renderModelPicker(120, 34)
+	assert.Contains(t, onlineView, "Magnitude: online (1)")
+
+	// Offline badge in Model Picker
+	m.Update(localModelsMsg{
+		discovery: router.LocalDiscovery{
+			Models:        nil,
+			BackendCounts: map[string]int{},
+		},
+	})
+	offlineView := m.renderModelPicker(120, 34)
+	assert.Contains(t, offlineView, "Magnitude: offline (/magnitude start)")
+
+	// /magnitude refresh triggers refreshLocalModelsCmd and appends system output
+	m.modelPicker.Open = false
+	_, cmd := m.Update(inputSubmittedMsg{text: "/magnitude refresh"})
+	require.NotNil(t, cmd, "expected /magnitude refresh to return refreshLocalModelsCmd")
+	assert.Equal(t, "Refreshing Local Discovery...", m.statusNotice)
+	require.NotEmpty(t, m.messages)
+	assert.Equal(t, "Magnitude", m.messages[len(m.messages)-1].name)
+}
+
 
 

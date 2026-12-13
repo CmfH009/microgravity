@@ -13,6 +13,7 @@ import (
 	"github.com/CmfH009/microgravity/internal/budget"
 	"github.com/CmfH009/microgravity/internal/config"
 	"github.com/CmfH009/microgravity/internal/git"
+	"github.com/CmfH009/microgravity/internal/router"
 	"github.com/CmfH009/microgravity/internal/skills"
 	"github.com/CmfH009/microgravity/internal/subagent"
 	"github.com/CmfH009/microgravity/internal/ui"
@@ -613,5 +614,81 @@ func TestHandler_ContextCompactBtwUsageMemory(t *testing.T) {
 	memRes := h.Execute(context.Background(), "/memory caching")
 	if !memRes.Handled || !strings.Contains(memRes.Output, "discussed caching") {
 		t.Fatalf("unexpected /memory result: %+v", memRes)
+	}
+}
+
+type fakeMagnitudeController struct {
+	status       router.MagnitudeStatus
+	startResult  bool
+	startCalls   int
+	inspectCalls int
+	afterStart   *router.MagnitudeStatus
+}
+
+func (f *fakeMagnitudeController) Inspect(context.Context) router.MagnitudeStatus {
+	f.inspectCalls++
+	return f.status
+}
+
+func (f *fakeMagnitudeController) Start(context.Context) bool {
+	f.startCalls++
+	if f.afterStart != nil {
+		f.status = *f.afterStart
+	}
+	return f.startResult
+}
+
+func TestHandleMagnitude(t *testing.T) {
+	sess := newFakeSession(t.TempDir())
+	mag := &fakeMagnitudeController{
+		status: router.MagnitudeStatus{
+			BaseURL:     "http://127.0.0.1:10100/inference/v1",
+			Reachable:   false,
+			ModelCount:  0,
+			BinaryPath:  `C:\bin\magnitude.exe`,
+			BinaryFound: true,
+		},
+		startResult: true,
+		afterStart: &router.MagnitudeStatus{
+			BaseURL:     "http://127.0.0.1:10100/inference/v1",
+			Reachable:   true,
+			ModelCount:  2,
+			BinaryPath:  `C:\bin\magnitude.exe`,
+			BinaryFound: true,
+		},
+	}
+	h := NewHandler(sess, Options{
+		Config:    newFakeConfigStore(),
+		Magnitude: mag,
+	})
+
+	// /magnitude and /magnitude status when offline
+	res := h.Execute(context.Background(), "/magnitude")
+	if !res.Handled || res.Action != ActionNone || !strings.Contains(res.Output, "offline") || !strings.Contains(res.Output, "/magnitude start") {
+		t.Fatalf("unexpected /magnitude offline result: %+v", res)
+	}
+
+	// /magnitude start brings it online and triggers local discovery refresh
+	startRes := h.Execute(context.Background(), "/magnitude start")
+	if !startRes.Handled || startRes.Action != ActionRefreshLocalModels || mag.startCalls != 1 || !strings.Contains(startRes.Output, "online (2 model(s))") {
+		t.Fatalf("unexpected /magnitude start result: %+v", startRes)
+	}
+
+	// /magnitude status when online
+	statusRes := h.Execute(context.Background(), "/magnitude status")
+	if !statusRes.Handled || statusRes.Action != ActionNone || !strings.Contains(statusRes.Output, "online (2 model(s))") {
+		t.Fatalf("unexpected /magnitude status online result: %+v", statusRes)
+	}
+
+	// /magnitude refresh triggers local discovery refresh
+	refRes := h.Execute(context.Background(), "/magnitude refresh")
+	if !refRes.Handled || refRes.Action != ActionRefreshLocalModels {
+		t.Fatalf("unexpected /magnitude refresh result: %+v", refRes)
+	}
+
+	// /magnitude invalid returns usage
+	badRes := h.Execute(context.Background(), "/magnitude bogus")
+	if !badRes.Handled || !strings.Contains(badRes.Output, "Usage: /magnitude [status|start|refresh]") {
+		t.Fatalf("unexpected /magnitude bogus result: %+v", badRes)
 	}
 }
