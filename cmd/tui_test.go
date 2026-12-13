@@ -1,6 +1,8 @@
 package cmd
 
 import (
+	"github.com/CmfH009/microgravity/internal/router"
+	"github.com/CmfH009/microgravity/internal/tui"
 	"context"
 	"fmt"
 	"net/http"
@@ -28,11 +30,13 @@ func newTestTUISession(t *testing.T, cwd string) *engine.Session {
 		cwd = t.TempDir()
 	}
 	sess, err := engine.NewSession(engine.SessionConfig{
+		RoutePolicy: router.RoutePolicy{
+			ActiveModel:      "gemma:2b",
+			LocalModel:   "gemma:2b",
+			CloudModel:   "gemini-3.6-flash",
+			ExplicitProvider: "ollama",
+		},
 		SessionName:      "tui-test",
-		ActiveModel:      "gemma:2b",
-		LocalModelName:   "gemma:2b",
-		CloudModelName:   "gemini-3.6-flash",
-		ExplicitProvider: "ollama",
 		Cwd:              cwd,
 		CoreMemory:       engine.DefaultCoreMemory,
 	})
@@ -98,9 +102,8 @@ func TestTUI_ViewportScrolling(t *testing.T) {
 }
 
 func TestTUI_LiveStreamingChunks(t *testing.T) {
-	// Ensure tuiStreamWriter is safe and buffers when tuiProgram == nil.
-	setTUIProgram(nil)
-	sw := newTUIStreamWriter(nil)
+	// Ensure tui.StreamWriter is safe and buffers when dispatcher == nil.
+	sw := tui.NewStreamWriter(nil, 0, nil)
 	n, err := sw.Write([]byte("Hello "))
 	require.NoError(t, err)
 	assert.Equal(t, 6, n)
@@ -152,10 +155,12 @@ func TestTUI_ExecuteTurnWithStreamWriterLoopback(t *testing.T) {
 	defer srv.Close()
 
 	sess, err := engine.NewSession(engine.SessionConfig{
+		RoutePolicy: router.RoutePolicy{
+			ActiveModel:      "gemma:2b",
+			LocalModel:   "gemma:2b",
+			ExplicitProvider: "ollama",
+		},
 		SessionName:      "stream-loopback-test",
-		ActiveModel:      "gemma:2b",
-		LocalModelName:   "gemma:2b",
-		ExplicitProvider: "ollama",
 		OllamaBaseURL:    srv.URL,
 		Cwd:              t.TempDir(),
 		CoreMemory:       engine.DefaultCoreMemory,
@@ -163,7 +168,7 @@ func TestTUI_ExecuteTurnWithStreamWriterLoopback(t *testing.T) {
 	require.NoError(t, err)
 	defer sess.Close()
 
-	sw := newTUIStreamWriter(nil)
+	sw := tui.NewStreamWriter(nil, 0, nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
@@ -299,6 +304,7 @@ func TestTUI_UpgradedStatusBar(t *testing.T) {
 	assert.Contains(t, view, "[Line ")
 
 	// Switch session config to cloud route and verify [CLOUD] pill even on 80-col width
+	sess.Config.RoutingMode = "cloud-only"
 	sess.Config.ExplicitProvider = "cloud"
 	sess.Config.ActiveModel = "gemini-3.6-flash"
 	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
@@ -415,8 +421,8 @@ func TestTUI_RewindCheckpointPicker(t *testing.T) {
 
 	// Open /rewind overlay and verify checkpoint listed
 	m.handleInput("/rewind")
-	assert.True(t, m.showRewindPicker)
-	require.NotEmpty(t, m.checkpoints)
+	assert.True(t, m.rewindPicker.Open)
+	require.NotEmpty(t, m.rewindPicker.Checkpoints)
 
 	overlayView := m.View()
 	assert.Contains(t, overlayView, "REWIND CHECKPOINT PICKER")
@@ -424,16 +430,16 @@ func TestTUI_RewindCheckpointPicker(t *testing.T) {
 
 	// Esc cancels without modifying disk
 	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
-	assert.False(t, m.showRewindPicker)
+	assert.False(t, m.rewindPicker.Open)
 	content, err := os.ReadFile(targetFile)
 	require.NoError(t, err)
 	assert.Equal(t, "modified state\n", string(content))
 
 	// Re-open /rewind and press Enter to restore
 	m.handleInput("/rewind")
-	assert.True(t, m.showRewindPicker)
+	assert.True(t, m.rewindPicker.Open)
 	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	assert.False(t, m.showRewindPicker)
+	assert.False(t, m.rewindPicker.Open)
 	assert.NoError(t, m.err)
 
 	restored, err := os.ReadFile(targetFile)

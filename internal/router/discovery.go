@@ -45,6 +45,7 @@ type DiscoveryEndpoints struct {
 	LlamaNVMeURL string
 	LMStudioURL  string
 	Timeout      time.Duration
+	AutoStart    bool
 }
 
 // DefaultDiscoveryEndpoints returns standard loopback endpoints with env overrides.
@@ -76,7 +77,7 @@ func DefaultDiscoveryEndpoints(ollamaBaseURL string) DiscoveryEndpoints {
 		MagnitudeURL: strings.TrimRight(magURL, "/"),
 		LlamaNVMeURL: strings.TrimRight(nvmeURL, "/"),
 		LMStudioURL:  strings.TrimRight(lmsURL, "/"),
-		Timeout:      450 * time.Millisecond,
+		Timeout:      1500 * time.Millisecond,
 	}
 }
 
@@ -86,9 +87,12 @@ func DiscoverLocalModels(ctx context.Context, eps DiscoveryEndpoints) LocalDisco
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if eps.AutoStart {
+		EnsureMagnitude(ctx, eps.MagnitudeURL)
+	}
 	timeout := eps.Timeout
 	if timeout <= 0 {
-		timeout = 450 * time.Millisecond
+		timeout = 1500 * time.Millisecond
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -369,6 +373,27 @@ func isStandardLocalOpenAIURL(rawURL string) bool {
 		strings.Contains(u, "localhost:11435/") ||
 		strings.Contains(u, "127.0.0.1:1234/") ||
 		strings.Contains(u, "localhost:1234/")
+}
+
+// ResolveDiscoveredModel constructs a DiscoveredModel from a model ID, backend/provider
+// name, and DiscoveryEndpoints. Returns false for unknown/non-local providers or empty IDs.
+func ResolveDiscoveredModel(modelID, provider string, eps DiscoveryEndpoints) (DiscoveredModel, bool) {
+	id := strings.TrimSpace(modelID)
+	if id == "" {
+		return DiscoveredModel{}, false
+	}
+	switch strings.ToLower(strings.TrimSpace(provider)) {
+	case "magnitude":
+		return DiscoveredModel{ID: id, Name: id, Provider: ProviderOpenAI, Backend: "magnitude", BaseURL: eps.MagnitudeURL}, true
+	case "llamacpp-nvme":
+		return DiscoveredModel{ID: id, Name: id, Provider: ProviderOpenAI, Backend: "llamacpp-nvme", BaseURL: eps.LlamaNVMeURL}, true
+	case "lm-studio":
+		return DiscoveredModel{ID: id, Name: id, Provider: ProviderOpenAI, Backend: "lm-studio", BaseURL: eps.LMStudioURL}, true
+	case ProviderOllama:
+		return DiscoveredModel{ID: id, Name: id, Provider: ProviderOllama, Backend: "ollama", BaseURL: eps.OllamaURL}, true
+	default:
+		return DiscoveredModel{}, false
+	}
 }
 
 func findDiscoveredModel(models []DiscoveredModel, candidates ...string) (DiscoveredModel, bool) {

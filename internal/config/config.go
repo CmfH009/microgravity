@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"golang.org/x/oauth2"
@@ -67,10 +68,6 @@ func SaveConfig(cfg *Config) error {
 	}
 	tmpPath := tmp.Name()
 	defer os.Remove(tmpPath)
-	if err := tmp.Chmod(0600); err != nil {
-		tmp.Close()
-		return err
-	}
 	if _, err := tmp.Write(data); err != nil {
 		tmp.Close()
 		return err
@@ -82,7 +79,23 @@ func SaveConfig(cfg *Config) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
+	if err := os.Chmod(tmpPath, 0600); err != nil {
+		return err
+	}
 	if err := os.Rename(tmpPath, path); err != nil {
+		if runtime.GOOS == "windows" {
+			backupPath := path + ".bak"
+			_ = os.Remove(backupPath)
+			if _, statErr := os.Stat(path); statErr == nil {
+				if bakErr := os.Rename(path, backupPath); bakErr == nil {
+					if renErr := os.Rename(tmpPath, path); renErr == nil {
+						_ = os.Remove(backupPath)
+						return nil
+					}
+					_ = os.Rename(backupPath, path)
+				}
+			}
+		}
 		return err
 	}
 	return nil
@@ -234,9 +247,9 @@ func SetLocalModelSelection(modelID, openAIBaseURL, openAIModel string) error {
 
 func normalizeRoutingMode(mode string) (string, bool) {
 	switch strings.ToLower(strings.TrimSpace(mode)) {
-	case "local-only", "local", "offline":
+	case "local-only", "local", "offline", "":
 		return "local-only", true
-	case "hybrid", "auto", "":
+	case "hybrid", "auto":
 		return "hybrid", true
 	case "cloud-only", "cloud":
 		return "cloud-only", true
@@ -246,7 +259,7 @@ func normalizeRoutingMode(mode string) (string, bool) {
 }
 
 // GetRoutingMode returns the persisted routing mode ("local-only", "hybrid", or "cloud-only"),
-// defaulting to "hybrid" when unset.
+// defaulting to "local-only" when unset.
 func GetRoutingMode() string {
 	cfg, err := LoadConfig()
 	if err == nil {
@@ -254,7 +267,7 @@ func GetRoutingMode() string {
 			return norm
 		}
 	}
-	return "hybrid"
+	return "local-only"
 }
 
 // SetRoutingMode validates and persists the active routing mode ("local-only", "hybrid", or "cloud-only").

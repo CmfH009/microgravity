@@ -9,19 +9,11 @@ import (
 
 // ConfigInput supplies CLI flags, environment, and persisted config for unified routing resolution.
 type ConfigInput struct {
-	Config           *config.Config
-	LocalFlag        bool
-	RoutingMode      string
-	ModelFlag        string
-	ActiveModel      string
-	LocalModel       string
-	CloudModel       string
-	LocalFastModel   string
-	LocalHeavyModel  string
-	OpenAIBaseURL    string
-	OpenAIAPIKey     string
-	OpenAIModel      string
-	ExplicitProvider string
+	Config       *config.Config
+	LocalFlag    bool
+	ModelFlag    string
+	OpenAIAPIKey string
+	RoutePolicy
 }
 
 // ResolvedConfig is the canonical, conflict-free routing configuration produced by ResolveConfig.
@@ -133,7 +125,7 @@ func IsLocalRoute(explicitProvider, routingMode, openAIBaseURL, activeModel, loc
 	if active != "" {
 		return !IsCloudModel(active)
 	}
-	return false
+	return true
 }
 
 // NormalizeRoutingMode canonicalizes a raw routing mode string into a valid RoutingMode,
@@ -230,7 +222,7 @@ func ResolveLocalTierModels(cfg *config.Config, fastFlag, heavyFlag, fallbackLoc
 
 // ResolveConfig consolidates CLI flags, environment variables, and persisted config into a single ResolvedConfig.
 func ResolveConfig(in ConfigInput) ResolvedConfig {
-	routingMode := ResolveRoutingMode(in.Config, in.LocalFlag, in.RoutingMode)
+	routingMode := ResolveRoutingMode(in.Config, in.LocalFlag, string(in.RoutingMode))
 	openAIBaseURL := ResolveOpenAIBaseURL(in.Config, in.OpenAIBaseURL)
 	openAIAPIKey := ResolveOpenAIAPIKey(in.Config, in.OpenAIAPIKey)
 

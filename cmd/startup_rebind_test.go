@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"github.com/CmfH009/microgravity/internal/router"
 	"context"
 	"net/http"
 	"net/http/httptest"
@@ -35,9 +36,11 @@ func TestBuildEngineSession_RebindsPersistedMagnitudeModelOnRestart(t *testing.T
 	}
 
 	sess, cleanup, err := BuildEngineSession(context.Background(), SessionOptions{
+		RoutePolicy: router.RoutePolicy{
+			ActiveModel: magID,
+		},
 		SessionName: "restart-magnitude-rebind",
 		Cwd:         tmp,
-		ActiveModel: magID,
 	})
 	if err != nil {
 		t.Fatalf("BuildEngineSession failed: %v", err)
@@ -80,9 +83,11 @@ func TestBuildEngineSession_AutoDiscoversOnFreshInstallEvenWithDefaultActiveMode
 	// Simulate mg tui / mg -p passing default resolved ActiveModel ("gemma4:e2b") on a fresh machine
 	// that only has Magnitude running.
 	sess, cleanup, err := BuildEngineSession(context.Background(), SessionOptions{
+		RoutePolicy: router.RoutePolicy{
+			ActiveModel: "gemma4:e2b",
+		},
 		SessionName: "fresh-install-autodiscover",
 		Cwd:         tmp,
-		ActiveModel: "gemma4:e2b",
 	})
 	if err != nil {
 		t.Fatalf("BuildEngineSession failed: %v", err)

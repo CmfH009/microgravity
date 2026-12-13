@@ -55,10 +55,12 @@ func TestSession_SwitchLocalModelRewiresOpenAIAndOllama(t *testing.T) {
 	defer ollamaSrv.Close()
 
 	sess, err := NewSession(SessionConfig{
+		RoutePolicy: router.RoutePolicy{
+			RoutingMode:    router.ModeLocalOnly,
+			ActiveModel:    "gemma4:e2b",
+			LocalModel: "gemma4:e2b",
+		},
 		SessionName:    "switch-local-model-test",
-		RoutingMode:    string(router.ModeLocalOnly),
-		ActiveModel:    "gemma4:e2b",
-		LocalModelName: "gemma4:e2b",
 		OllamaBaseURL:  ollamaSrv.URL,
 		Cwd:            t.TempDir(),
 		CoreMemory:     DefaultCoreMemory,
@@ -145,12 +147,14 @@ func TestLocalTurnPromptBudgeting_PreventsPrefillStall(t *testing.T) {
 	}
 
 	sess, err := NewSession(SessionConfig{
+		RoutePolicy: router.RoutePolicy{
+			RoutingMode:      router.ModeLocalOnly,
+			ExplicitProvider: router.ProviderOpenAI,
+			OpenAIBaseURL:    "http://127.0.0.1:10100/inference/v1",
+			OpenAIModel:      "gemma4:e2b",
+			ActiveModel:      "gemma4:e2b",
+		},
 		SessionName:      "local-budget-test",
-		RoutingMode:      string(router.ModeLocalOnly),
-		ExplicitProvider: router.ProviderOpenAI,
-		OpenAIBaseURL:    "http://127.0.0.1:10100/inference/v1",
-		OpenAIModel:      "gemma4:e2b",
-		ActiveModel:      "gemma4:e2b",
 		Cwd:              t.TempDir(),
 		CoreMemory:       DefaultCoreMemory,
 		Registry:         reg,

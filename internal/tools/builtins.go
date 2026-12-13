@@ -58,8 +58,9 @@ func RegisterBuiltinsWithPolicy(r *Registry, eb *events.EventBus, sched *schedul
 	// 5. Web tools (search_web, read_url_content)
 	RegisterWebTools(r)
 
-	// 6. Interactive UI & Artifact tools (ask_question, generate_image)
+	// 6. Interactive UI & Artifact tools (ask_question, ask_user, generate_image)
 	RegisterUIArtifactTools(r)
+	RegisterAskUserTool(r)
 
 	// 7. Legacy tools & backward compatibility
 	registerLegacyTools(r, pol, ragStore)
@@ -153,18 +154,18 @@ func registerLegacyTools(r *Registry, defaultPolicy *policy.Policy, ragStore *ra
 		},
 	}, func(ctx context.Context, args map[string]interface{}) (string, error) {
 		path, _ := args["path"].(string)
+		if path == "" {
+			path, _ = args["TargetFile"].(string)
+		}
 		content, _ := args["content"].(string)
+		if content == "" {
+			content, _ = args["CodeContent"].(string)
+		}
 		if path == "" {
 			return "", fmt.Errorf("path is required")
 		}
-		resolvedPath, err := defaultPolicy.ResolvePath(path)
-		if err != nil {
-			return "", err
-		}
-		if err := atomicWriteFile(resolvedPath, []byte(content), 0644); err != nil {
-			return "", err
-		}
-		return fmt.Sprintf("Successfully wrote %d bytes to %s", len(content), resolvedPath), nil
+		allowSecrets, _ := args["AllowSecrets"].(bool)
+		return executeWriteFile(defaultPolicy, path, content, true, allowSecrets)
 	})
 
 	if ragStore != nil {
@@ -236,26 +237,21 @@ func RegisterMCPResourceTools(r *Registry, mcpNamedClients map[string]*mcp.Clien
 			return "", fmt.Errorf("ServerName and ToolName are required")
 		}
 
-		if client, ok := mcpNamedClients[serverName]; ok {
-			content, err := client.CallTool(toolName, toolArgs)
-			if err == nil && len(content) > 0 {
-				var sb strings.Builder
-				for _, c := range content {
-					sb.WriteString(c.Text)
-				}
-				return sb.String(), nil
-			}
+		client, ok := mcpNamedClients[serverName]
+		if !ok || client == nil {
+			return "", fmt.Errorf("MCP server %q not found", serverName)
 		}
 
-		for _, client := range mcpNamedClients {
-			content, err := client.CallTool(toolName, toolArgs)
-			if err == nil && len(content) > 0 {
-				var sb strings.Builder
-				for _, c := range content {
-					sb.WriteString(c.Text)
-				}
-				return sb.String(), nil
+		content, err := client.CallTool(toolName, toolArgs)
+		if err != nil {
+			return "", fmt.Errorf("MCP tool %q on server %q failed: %w", toolName, serverName, err)
+		}
+		if len(content) > 0 {
+			var sb strings.Builder
+			for _, c := range content {
+				sb.WriteString(c.Text)
 			}
+			return sb.String(), nil
 		}
 		return fmt.Sprintf("MCP Tool [%s] on server [%s] executed with empty output.", toolName, serverName), nil
 	})

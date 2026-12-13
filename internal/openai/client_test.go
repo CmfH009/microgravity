@@ -515,3 +515,27 @@ func TestOpenAI_ConcurrentStress_Race(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestOpenAI_StreamCleanEOFWithFinishReasonWithoutDoneAndReasoning(t *testing.T) {
+	isolateOpenAITestEnv(t)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte(`data: {"choices":[{"index":0,"delta":{"reasoning_content":"step 1. "}}]}` + "\n\n"))
+		_, _ = w.Write([]byte(`data: {"choices":[{"index":0,"delta":{"reasoning":"step 2."}}]}` + "\n\n"))
+		_, _ = w.Write([]byte(`data: {"choices":[{"index":0,"delta":{"content":"final answer"},"finish_reason":"stop"}]}` + "\n\n"))
+		// Deliberately omit data: [DONE] to verify finish_reason clean EOF handling.
+	}))
+	defer srv.Close()
+
+	client := NewClient(srv.URL+"/v1", "")
+	var out bytes.Buffer
+	res, err := client.GenerateWithTools(context.Background(), "magnitude-model", "hi", nil, nil, &out)
+	if err != nil {
+		t.Fatalf("expected clean EOF with finish_reason to succeed, got %v", err)
+	}
+	want := "<think>step 1. step 2.</think>\nfinal answer"
+	if res.Text != want {
+		t.Fatalf("res.Text = %q, want %q", res.Text, want)
+	}
+}

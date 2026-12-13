@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"github.com/CmfH009/microgravity/internal/router"
 	"fmt"
 	"strings"
 	"sync"
@@ -58,8 +59,10 @@ func TestChallenger_RoundTrip_InterleavedMessages(t *testing.T) {
 
 func TestChallenger_SetMessages_ToolAssistant_LossOfRole(t *testing.T) {
 	sess, err := NewSession(SessionConfig{
+		RoutePolicy: router.RoutePolicy{
+			ActiveModel: "gemini-3.8-flash",
+		},
 		SessionName: "tool_assistant_loss_test",
-		ActiveModel: "gemini-3.8-flash",
 	})
 	if err != nil {
 		t.Fatalf("Failed to initialize session: %v", err)
@@ -86,8 +89,10 @@ func TestChallenger_SetMessages_ToolAssistant_LossOfRole(t *testing.T) {
 
 func TestChallenger_Concurrent_Session_AddMessage_Race(t *testing.T) {
 	sess, err := NewSession(SessionConfig{
+		RoutePolicy: router.RoutePolicy{
+			ActiveModel: "gemini-3.8-flash",
+		},
 		SessionName: "challenger_concurrent_test",
-		ActiveModel: "gemini-3.8-flash",
 	})
 	if err != nil {
 		t.Fatalf("Failed to initialize session: %v", err)
@@ -326,8 +331,10 @@ func TestChallenger_SystemPrompt_LettaInvariants(t *testing.T) {
 </core_memory>`
 
 	sess, err := NewSession(SessionConfig{
+		RoutePolicy: router.RoutePolicy{
+			ActiveModel: "gemini-3.8-flash",
+		},
 		SessionName: "system_prompt_test",
-		ActiveModel: "gemini-3.8-flash",
 		CoreMemory:  customCoreMemory,
 	})
 	if err != nil {

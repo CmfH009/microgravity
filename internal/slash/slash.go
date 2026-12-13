@@ -4,13 +4,16 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/CmfH009/microgravity/internal/audit"
+	"github.com/CmfH009/microgravity/internal/budget"
 	"github.com/CmfH009/microgravity/internal/changelog"
 	"github.com/CmfH009/microgravity/internal/config"
 	"github.com/CmfH009/microgravity/internal/git"
+	"github.com/CmfH009/microgravity/internal/memory"
 	"github.com/CmfH009/microgravity/internal/pruner"
 	"github.com/CmfH009/microgravity/internal/rules"
 	"github.com/CmfH009/microgravity/internal/skills"
@@ -37,6 +40,7 @@ const (
 	ActionCopy             Action = "copy"
 	ActionExport           Action = "export"
 	ActionRefreshGit       Action = "refresh_git"
+	ActionShowBtwModal     Action = "show_btw_modal"
 )
 
 // Routing mode constants shared across interactive shells.
@@ -155,6 +159,18 @@ func (defaultSubagentController) Spawn(ctx context.Context, promptTask string) (
 	return subagent.GetManager().Spawn(ctx, id, "Subagent Worker", subagent.ProfileGeneral, promptTask, "", subagent.WorkspaceInherit, nil)
 }
 
+// ContextBreakdownInfo reports itemized token estimates for /context.
+type ContextBreakdownInfo struct {
+	SystemPrompt int
+	Rules        int
+	Skills       int
+	ToolsAndMCP  int
+	Memory       int
+	Conversation int
+	Total        int
+	Limit        int
+}
+
 // Options configures optional seams and shell capabilities on Handler.
 type Options struct {
 	Config            ConfigStore
@@ -165,6 +181,11 @@ type Options struct {
 	AuditWorkspace    func(cwd string) (string, error)
 	LoadRules         func(cwd string) (string, error)
 	RenderChangelog   func() string
+	ContextBreakdown  func() ContextBreakdownInfo
+	CompactHistory    func(ctx context.Context, focus string) (beforeTokens, afterTokens int, err error)
+	AskEphemeral      func(ctx context.Context, prompt string) (string, error)
+	GetBudgetStatus   func() budget.Status
+	SearchMemory      func(query string) ([]string, error)
 	DefaultLocalModel string
 	SupportsOverlays  bool
 }
@@ -213,6 +234,12 @@ func NewHandler(sess Session, opts Options) *Handler {
 	}
 	if opts.RenderChangelog == nil {
 		opts.RenderChangelog = changelog.Render
+	}
+	if opts.GetBudgetStatus == nil {
+		opts.GetBudgetStatus = budget.GetStatus
+	}
+	if opts.SearchMemory == nil {
+		opts.SearchMemory = defaultSearchMemory
 	}
 	h := &Handler{
 		Sess: sess,
@@ -276,6 +303,9 @@ func (h *Handler) buildCommandTable() map[string]commandFunc {
 		"/usage":            usageFn,
 		"/quota":            usageFn,
 		"/credits":          usageFn,
+		"/context":          func(context.Context, string, string) Result { return h.handleContext() },
+		"/compact":          func(ctx context.Context, _, arg string) Result { return h.handleCompact(ctx, arg) },
+		"/btw":              func(ctx context.Context, _, arg string) Result { return h.handleBtw(ctx, arg) },
 		"/audit":            func(context.Context, string, string) Result { return h.handleAudit() },
 		"/subagents":        func(ctx context.Context, _, arg string) Result { return h.handleSubagents(ctx, arg) },
 		"/schedule":         func(_ context.Context, _, arg string) Result { return h.handleSchedule(arg) },
@@ -388,4 +418,35 @@ func splitCommand(trimmed string) (cmdWord, arg string) {
 		return strings.ToLower(trimmed), ""
 	}
 	return strings.ToLower(trimmed[:idx]), strings.TrimSpace(trimmed[idx+1:])
+}
+
+func defaultSearchMemory(query string) ([]string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil, err
+	}
+	dbPath := filepath.Join(home, ".microgravity", "memory.db")
+	if _, err := os.Stat(dbPath); err != nil {
+		return nil, nil
+	}
+	store, err := memory.NewMemoryStore(dbPath)
+	if err != nil {
+		return nil, err
+	}
+	defer store.Close()
+
+	results, err := store.RetrieveRelevant(query, 8)
+	if err != nil {
+		return nil, err
+	}
+	filtered := memory.FilterRelevant(results, 0.15)
+	if len(filtered) == 0 {
+		filtered = results
+	}
+	memory.SortResults(filtered)
+	var out []string
+	for _, r := range filtered {
+		out = append(out, memory.FormatResult(r))
+	}
+	return out, nil
 }

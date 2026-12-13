@@ -44,7 +44,7 @@ var _ router.Provider = (*Client)(nil)
 
 func newDefaultHTTPClient() *http.Client {
 	return httputil.NewClient(httputil.ClientConfig{
-		ResponseHeaderTimeout: 3 * time.Minute,
+		ResponseHeaderTimeout: 10 * time.Minute,
 	})
 }
 
@@ -80,30 +80,62 @@ func readBoundedErrorBody(body io.ReadCloser) string {
 	return httputil.ReadBoundedErrorBody(body)
 }
 
+// EnsureOllama checks whether the default local Ollama server is reachable and starts
+// `ollama serve` detached if installed.
 func EnsureOllama() {
+	EnsureOllamaAt(defaultBaseURL, false)
+}
+
+// EnsureOllamaAt checks whether the Ollama server at baseURL is reachable and starts
+// `ollama serve` detached in the background if installed. When quiet is true, nothing
+// is printed to stdout/stderr (safe for TUI mode).
+func EnsureOllamaAt(baseURL string, quiet bool) {
+	target := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if target == "" {
+		target = defaultBaseURL
+	}
 	client := &http.Client{Timeout: 2 * time.Second}
-	resp, err := client.Get(defaultBaseURL + "/")
-	if err == nil {
+	if resp, err := client.Get(target + "/"); err == nil {
 		drainAndClose(resp.Body)
 		return
 	}
 
 	// Not responding, check if installed
-	_, err = exec.LookPath("ollama")
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "\n⚠️ Ollama is not running and doesn't seem to be installed.")
-		fmt.Fprintln(os.Stderr, "To use local models, please install it from https://ollama.com/")
+	if _, err := exec.LookPath("ollama"); err != nil {
+		if !quiet {
+			fmt.Fprintln(os.Stderr, "\n⚠️ Ollama is not running and doesn't seem to be installed.")
+			fmt.Fprintln(os.Stderr, "To use local models, please install it from https://ollama.com/")
+		}
 		return
 	}
 
-	fmt.Println("🚀 Starting Ollama daemon in the background...")
+	if !quiet {
+		fmt.Println("🚀 Starting Ollama daemon in the background...")
+	}
 	cmd := exec.Command("ollama", "serve")
+	cmd.Stdin = nil
+	cmd.Stdout = nil
+	cmd.Stderr = nil
+	detachOllamaProcess(cmd)
 	if err := cmd.Start(); err != nil {
-		fmt.Fprintf(os.Stderr, "Failed to start Ollama: %v\n", err)
+		if !quiet {
+			fmt.Fprintf(os.Stderr, "Failed to start Ollama: %v\n", err)
+		}
 		return
 	}
-	// Give it a moment to boot
-	time.Sleep(2 * time.Second)
+	if cmd.Process != nil {
+		_ = cmd.Process.Release()
+	}
+
+	// Poll briefly so callers can immediately talk to the newly started daemon.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if resp, err := client.Get(target + "/"); err == nil {
+			drainAndClose(resp.Body)
+			return
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
 }
 
 type OllamaTool struct {
@@ -120,6 +152,7 @@ type OllamaFunctionDefinition struct {
 type OllamaFunction = OllamaFunctionDefinition
 
 type OllamaToolCall struct {
+	ID       string                 `json:"id,omitempty"`
 	Function OllamaToolCallFunction `json:"function"`
 }
 
@@ -139,10 +172,13 @@ type ChatMessage struct {
 }
 
 type ChatRequest struct {
-	Model    string        `json:"model"`
-	Messages []ChatMessage `json:"messages"`
-	Tools    []OllamaTool  `json:"tools,omitempty"`
-	Stream   bool          `json:"stream"`
+	Model    string         `json:"model"`
+	Messages []ChatMessage  `json:"messages"`
+	Tools    []OllamaTool   `json:"tools,omitempty"`
+	Stream   bool           `json:"stream"`
+	Format   any            `json:"format,omitempty"`
+	Think    any            `json:"think,omitempty"`
+	Options  map[string]any `json:"options,omitempty"`
 }
 
 type ChatResponse struct {
@@ -266,6 +302,7 @@ func (c *Client) GenerateWithTools(ctx context.Context, model, prompt string, im
 
 	var fullResponse strings.Builder
 	var toolCalls []cmdparse.ToolCall
+	var lastToolCallID string
 	scanner := bufio.NewScanner(resp.Body)
 	scanBuf := make([]byte, 1024*1024)
 	scanner.Buffer(scanBuf, 10*1024*1024) // 10MB max capacity
@@ -346,24 +383,27 @@ func (c *Client) GenerateWithTools(ctx context.Context, model, prompt string, im
 				}
 			} else {
 				// Chunk contains a function name.
-				// Check if this is a delta continuation of the current active tool call.
+				// Only merge into the previous tool call when tool call ID matches
+				// or arguments are fragmented (empty previous args or disjoint keys).
 				isContinuation := false
 				if len(toolCalls) > 0 && toolCalls[len(toolCalls)-1].ToolCall == name {
-					lastArgs := toolCalls[len(toolCalls)-1].Arguments
-					if len(lastArgs) == 0 || len(args) == 0 {
-						isContinuation = true
+					if tc.ID != "" && lastToolCallID != "" {
+						isContinuation = (tc.ID == lastToolCallID)
 					} else {
-						collides := false
-						for k, v := range args {
-							if existingVal, exists := lastArgs[k]; exists {
-								if existingVal != v {
-									collides = true
+						lastArgs := toolCalls[len(toolCalls)-1].Arguments
+						if len(lastArgs) == 0 && len(args) > 0 {
+							isContinuation = true
+						} else if len(lastArgs) > 0 && len(args) > 0 {
+							overlaps := false
+							for k := range args {
+								if _, exists := lastArgs[k]; exists {
+									overlaps = true
 									break
 								}
 							}
-						}
-						if !collides {
-							isContinuation = true
+							if !overlaps {
+								isContinuation = true
+							}
 						}
 					}
 				}
@@ -376,6 +416,9 @@ func (c *Client) GenerateWithTools(ctx context.Context, model, prompt string, im
 					for k, v := range args {
 						toolCalls[lastIdx].Arguments[k] = v
 					}
+					if tc.ID != "" {
+						lastToolCallID = tc.ID
+					}
 				} else {
 					newArgs := make(map[string]interface{})
 					for k, v := range args {
@@ -385,6 +428,7 @@ func (c *Client) GenerateWithTools(ctx context.Context, model, prompt string, im
 						ToolCall:  name,
 						Arguments: newArgs,
 					})
+					lastToolCallID = tc.ID
 				}
 			}
 		}

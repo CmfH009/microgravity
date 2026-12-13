@@ -616,3 +616,46 @@ func TestResolvePathSymlinkAndAncestorEscape(t *testing.T) {
 	}
 }
 
+func TestCheckPathDenied_DotEnvGlobPrecision(t *testing.T) {
+	root := t.TempDir()
+	p := New([]string{root}, true, false).WithToolRules(nil, nil, []string{"*.env"})
+
+	denied := []string{
+		filepath.Join(root, ".env"),
+		filepath.Join(root, "prod.env"),
+		filepath.Join(root, "sub", ".env"),
+	}
+	for _, path := range denied {
+		if err := p.CheckPathDenied(path); err == nil {
+			t.Errorf("expected %q to be denied by *.env", path)
+		}
+	}
+
+	allowed := []string{
+		filepath.Join(root, ".envrc"),
+		filepath.Join(root, "my.env.bak"),
+		filepath.Join(root, "env_notes.txt"),
+		filepath.Join(root, "environment.go"),
+	}
+	for _, path := range allowed {
+		if err := p.CheckPathDenied(path); err != nil {
+			t.Errorf("expected %q to be allowed by *.env, got %v", path, err)
+		}
+	}
+}
+
+func TestPolicy_ReadOnly(t *testing.T) {
+	p := New([]string{t.TempDir()}, true, false)
+	if p.IsReadOnly() {
+		t.Fatal("expected IsReadOnly() to default to false")
+	}
+	p.SetReadOnly(true)
+	if !p.IsReadOnly() {
+		t.Fatal("expected IsReadOnly() to return true after SetReadOnly(true)")
+	}
+	p.SetReadOnly(false)
+	if p.IsReadOnly() {
+		t.Fatal("expected IsReadOnly() to return false after SetReadOnly(false)")
+	}
+}
+

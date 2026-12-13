@@ -155,6 +155,11 @@ func truncateToolLine(s string, maxRunes int) string {
 // summary (expanded == false) or with full parameters and output preview (expanded == true).
 // All styles are resolved dynamically from RoleColor at render time.
 func RenderCollapsibleToolCard(toolName string, args map[string]interface{}, duration time.Duration, success bool, output string, expanded bool) string {
+	return RenderCollapsibleToolCardWidth(toolName, args, duration, success, output, expanded, 0)
+}
+
+// RenderCollapsibleToolCardWidth renders a tool call card constrained to width (when > 0).
+func RenderCollapsibleToolCardWidth(toolName string, args map[string]interface{}, duration time.Duration, success bool, output string, expanded bool, width int) string {
 	pal := currentToolCardPalette()
 	icon := getToolIcon(toolName)
 
@@ -167,6 +172,18 @@ func RenderCollapsibleToolCard(toolName string, args map[string]interface{}, dur
 	box := pal.boxSuccess
 	if !success {
 		box = pal.boxFailed
+	}
+	innerMax := 92
+	if width > 0 {
+		boxW := width - 2
+		if boxW < 28 {
+			boxW = 28
+		}
+		box = box.MaxWidth(width).Width(boxW)
+		innerMax = boxW - 4
+		if innerMax < 20 {
+			innerMax = 20
+		}
 	}
 
 	if !expanded {
@@ -184,6 +201,9 @@ func RenderCollapsibleToolCard(toolName string, args map[string]interface{}, dur
 			metaSummary = "  " + pal.meta.Render("("+strings.Join(summaryParts, ", ")+")")
 		}
 		compactLine := fmt.Sprintf("▸ %s %s  %s %s%s", icon, pal.header.Render(toolName), statusBadge, durationText, metaSummary)
+		if width > 0 && lipgloss.Width(compactLine) > innerMax {
+			compactLine = fmt.Sprintf("▸ %s %s  %s %s", icon, pal.header.Render(truncateToolLine(toolName, max(8, innerMax-26))), statusBadge, durationText)
+		}
 		return box.Render(compactLine)
 	}
 
@@ -198,9 +218,10 @@ func RenderCollapsibleToolCard(toolName string, args map[string]interface{}, dur
 			keys = append(keys, k)
 		}
 		sort.Strings(keys)
+		valMax := max(16, innerMax-8)
 		for _, k := range keys {
 			vBytes, _ := json.Marshal(args[k])
-			valPreview := truncateToolLine(string(vBytes), 88)
+			valPreview := truncateToolLine(string(vBytes), valMax)
 			sb.WriteString(fmt.Sprintf("  • %s: %s\n", pal.key.Render(k), pal.val.Render(valPreview)))
 		}
 	}
@@ -214,7 +235,7 @@ func RenderCollapsibleToolCard(toolName string, args map[string]interface{}, dur
 			limit = maxLines
 		}
 		for i := 0; i < limit; i++ {
-			sb.WriteString(truncateToolLine(lines[i], 92) + "\n")
+			sb.WriteString(truncateToolLine(lines[i], innerMax) + "\n")
 		}
 		if len(lines) > maxLines {
 			sb.WriteString(pal.meta.Render(fmt.Sprintf("... (%d lines truncated)", len(lines)-maxLines)))

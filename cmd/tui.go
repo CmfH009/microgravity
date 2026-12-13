@@ -6,12 +6,12 @@ import (
 	"os"
 	"os/signal"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/CmfH009/microgravity/internal/config"
+	mgctx "github.com/CmfH009/microgravity/internal/context"
 	"github.com/CmfH009/microgravity/internal/engine"
 	"github.com/CmfH009/microgravity/internal/executor"
 	"github.com/CmfH009/microgravity/internal/history"
@@ -20,6 +20,8 @@ import (
 	"github.com/CmfH009/microgravity/internal/router"
 	"github.com/CmfH009/microgravity/internal/sessions"
 	"github.com/CmfH009/microgravity/internal/slash"
+	"github.com/CmfH009/microgravity/internal/tools"
+	"github.com/CmfH009/microgravity/internal/tui"
 	"github.com/CmfH009/microgravity/internal/ui"
 	"github.com/CmfH009/microgravity/internal/updater"
 	"github.com/spf13/cobra"
@@ -52,6 +54,39 @@ type toolEventMsg struct {
 type streamChunkMsg struct {
 	gen   uint64
 	chunk string
+}
+
+// thoughtChunkMsg is sent when a live reasoning/thought chunk arrives.
+type thoughtChunkMsg struct {
+	gen   uint64
+	chunk string
+}
+
+// fileIndexMsg delivers the workspace file index built asynchronously for @ completion.
+type fileIndexMsg struct {
+	index *mgctx.FileIndex
+	err   error
+}
+
+// askUserRequestMsg triggers an interactive ask_user modal overlay.
+type askUserRequestMsg struct {
+	question    string
+	options     []string
+	multiSelect bool
+	defaultVal  string
+	replyCh     chan string
+}
+
+type btwModalState struct {
+	question string
+	answer   string
+}
+
+type mdCacheKey struct {
+	msgIdx      int
+	contentHash uint64
+	width       int
+	theme       string
 }
 
 // stateMsg is sent when the session execution state changes.
@@ -95,144 +130,29 @@ type tickMsg time.Time
 
 var tuiSpinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
 
-// tuiDispatcher decouples external callers (onStateChange, tool events, stream
-// chunks) from Bubble Tea's synchronous p.Send channel so calling sendTUIMsg
-// from inside Update() never deadlocks the event loop.
-type tuiDispatcher struct {
-	program *tea.Program
-	ch      chan tea.Msg
-	done    chan struct{}
-	once    sync.Once
-}
-
-func newTUIDispatcher(p *tea.Program) *tuiDispatcher {
-	d := &tuiDispatcher{
-		program: p,
-		ch:      make(chan tea.Msg, 512),
-		done:    make(chan struct{}),
-	}
-	go func() {
-		for {
-			select {
-			case <-d.done:
-				return
-			case msg := <-d.ch:
-				d.program.Send(msg)
-			}
+// coalesceTUIMsg merges consecutive streamChunkMsg or thoughtChunkMsg events
+// of the same turn generation inside the async tui.Dispatcher queue.
+func coalesceTUIMsg(prev, next tea.Msg) (tea.Msg, bool) {
+	if sc, ok := next.(streamChunkMsg); ok {
+		if p, okPrev := prev.(streamChunkMsg); okPrev && p.gen == sc.gen {
+			p.chunk += sc.chunk
+			return p, true
 		}
-	}()
-	return d
-}
-
-func (d *tuiDispatcher) stop() {
-	if d != nil {
-		d.once.Do(func() {
-			close(d.done)
-		})
 	}
-}
-
-func (d *tuiDispatcher) send(msg tea.Msg) {
-	if d == nil {
-		return
+	if tc, ok := next.(thoughtChunkMsg); ok {
+		if p, okPrev := prev.(thoughtChunkMsg); okPrev && p.gen == tc.gen {
+			p.chunk += tc.chunk
+			return p, true
+		}
 	}
-	select {
-	case <-d.done:
-		return
-	case d.ch <- msg:
-		return
-	default:
-		go func() {
-			select {
-			case <-d.done:
-			case d.ch <- msg:
-			}
-		}()
-	}
-}
-
-// tuiProgram and tuiDisp are set by RunTUI so executeTurn and tuiStreamWriter can message the loop.
-var (
-	tuiProgram   *tea.Program
-	tuiDisp      *tuiDispatcher
-	tuiProgramMu sync.RWMutex
-)
-
-func setTUIProgram(p *tea.Program) {
-	tuiProgramMu.Lock()
-	if tuiDisp != nil {
-		tuiDisp.stop()
-		tuiDisp = nil
-	}
-	tuiProgram = p
-	if p != nil {
-		tuiDisp = newTUIDispatcher(p)
-	}
-	tuiProgramMu.Unlock()
-}
-
-func getTUIProgram() *tea.Program {
-	tuiProgramMu.RLock()
-	defer tuiProgramMu.RUnlock()
-	return tuiProgram
-}
-
-func sendTUIMsg(msg tea.Msg) {
-	tuiProgramMu.RLock()
-	disp := tuiDisp
-	tuiProgramMu.RUnlock()
-	if disp != nil {
-		disp.send(msg)
-	}
-}
-
-// tuiStreamWriter bridges engine.ExecuteTurn streaming output into Bubble Tea streamChunkMsg events.
-// When no Bubble Tea program is attached (e.g. unit tests), chunks are safely buffered without error.
-type tuiStreamWriter struct {
-	mu      sync.Mutex
-	program *tea.Program
-	gen     uint64
-	buf     strings.Builder
-}
-
-func newTUIStreamWriter(p *tea.Program) *tuiStreamWriter {
-	return &tuiStreamWriter{program: p}
-}
-
-func newTUIStreamWriterWithGen(p *tea.Program, gen uint64) *tuiStreamWriter {
-	return &tuiStreamWriter{program: p, gen: gen}
-}
-
-func (w *tuiStreamWriter) Write(p []byte) (int, error) {
-	if len(p) == 0 {
-		return 0, nil
-	}
-	chunk := string(p)
-	w.mu.Lock()
-	w.buf.WriteString(chunk)
-	prog := w.program
-	gen := w.gen
-	w.mu.Unlock()
-
-	msg := streamChunkMsg{gen: gen, chunk: chunk}
-	if prog != nil {
-		prog.Send(msg)
-	} else {
-		sendTUIMsg(msg)
-	}
-	return len(p), nil
-}
-
-func (w *tuiStreamWriter) String() string {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.buf.String()
+	return nil, false
 }
 
 // uiRenderable is a single rendered chat message.
 type uiRenderable struct {
 	role     engine.MessageRole
 	content  string
+	thought  string
 	name     string
 	args     map[string]interface{}
 	duration time.Duration
@@ -254,35 +174,43 @@ type model struct {
 	historyIdx   int
 	historyDraft string
 
-	// Live /slash autocomplete popup
+	// Live /slash & @file autocomplete popups
 	slashCursor    int
 	slashDismissed bool
+	fileIndex      *mgctx.FileIndex
+	atCursor       int
+	atDismissed    bool
 
 	// Scrollable viewport
 	scrollOffset int
 	autoScroll   bool
 
 	// Streaming & turn telemetry
-	status          engine.ExecutionState
-	streamingText   string
-	turnStartMsgIdx int
-	turnStartedAt   time.Time
-	firstTokenAt    time.Time
-	turnGen         uint64
-	turnCancel      context.CancelFunc
-	liveToolCount   int
-	spinnerFrame    int
-	nowFn           func() time.Time
-	copyClipboardFn func(text string) error
-	err             error
-	quitting        bool
+	status           engine.ExecutionState
+	streamingText    string
+	streamingThought string
+	pendingImages    []string
+	turnStartMsgIdx  int
+	turnStartedAt    time.Time
+	firstTokenAt     time.Time
+	turnGen          uint64
+	turnCancel       context.CancelFunc
+	liveToolCount    int
+	spinnerFrame     int
+	nowFn            func() time.Time
+	copyClipboardFn  func(text string) error
+	err              error
+	quitting         bool
 
 	// Layout & rendering
 	width            int
 	height           int
 	renderer         *ui.ArtifactRenderer
+	mdCache          map[mdCacheKey]string
 	toolsExpanded    bool
 	thinkingExpanded bool
+	sessionMode      string
+	planPendingExec  bool
 
 	// Theme, git & local discovery cache
 	activeTheme       string
@@ -298,22 +226,24 @@ type model struct {
 	pendingInitialPrompt string
 
 	// Overlays & split-pane views
-	showHelp             bool
-	showSwarm            bool
-	showModelPicker      bool
-	modelFilter          string
-	modelCursor          int
-	showSessionPicker    bool
-	sessionList          []sessions.SessionInfo
-	sessionFilter        string
-	sessionCursor        int
-	listSessionsFn       func() ([]sessions.SessionInfo, error)
-	showThemePicker      bool
-	themeCursor          int
-	showRewindPicker     bool
-	checkpoints          []slash.CheckpointItem
-	rewindCursor         int
-	pendingApproval      *approvalRequestMsg
+	dispatcher      *tui.Dispatcher
+	showHelp        bool
+	showSwarm       bool
+	modelPicker     tui.ModelPicker
+	sessionPicker   tui.SessionPicker
+	listSessionsFn  func() ([]sessions.SessionInfo, error)
+	showThemePicker bool
+	themeCursor     int
+	rewindPicker    tui.RewindPicker
+	pendingApproval *approvalRequestMsg
+	approvalModal   tui.ApprovalModal
+	pendingAskUser  *askUserRequestMsg
+	askUserCursor   int
+	askUserInput         string
+	btwModal             *btwModalState
+	showTaskDrawer       bool
+	taskCursor           int
+	helpScroll           int
 	alwaysAllowTools     map[string]bool
 	lastApprovalDecision ApprovalDecision
 	slashHandler         *slash.Handler
@@ -329,6 +259,12 @@ func newModel(sess *engine.Session, ctx context.Context) *model {
 	if sess != nil {
 		ollamaURL = sess.Config.OllamaBaseURL
 	}
+	mode := "default"
+	if sess != nil && strings.TrimSpace(sess.Config.Mode) != "" {
+		mode = strings.ToLower(strings.TrimSpace(sess.Config.Mode))
+	}
+	sh := newSlashHandler(sess, nil, true)
+	wireSlashSessionHooks(sh, sess)
 	m := &model{
 		sess:             sess,
 		ctx:              ctx,
@@ -339,17 +275,21 @@ func newModel(sess *engine.Session, ctx context.Context) *model {
 		width:            100,
 		height:           30,
 		renderer:         renderer,
+		mdCache:          make(map[mdCacheKey]string),
 		toolsExpanded:    false,
 		thinkingExpanded: false,
+		sessionMode:      mode,
 		activeTheme:      ui.ActiveThemeName(),
 		nowFn:            time.Now,
 		copyClipboardFn:  copyToSystemClipboard,
 		listSessionsFn:   func() ([]sessions.SessionInfo, error) { return sessions.NewManager().ListSessions() },
 		alwaysAllowTools: make(map[string]bool),
-		slashHandler:     newSlashHandler(sess, nil, true),
+		slashHandler:     sh,
+		dispatcher:       tui.NewDispatcher(coalesceTUIMsg),
 		discoverModelsFn: func(dctx context.Context) router.LocalDiscovery {
-			router.EnsureMagnitude(dctx, "")
-			return router.DiscoverLocalModels(dctx, router.DefaultDiscoveryEndpoints(ollamaURL))
+			eps := router.DefaultDiscoveryEndpoints(ollamaURL)
+			eps.AutoStart = true
+			return router.DiscoverLocalModels(dctx, eps)
 		},
 	}
 	if sess != nil {
@@ -359,6 +299,27 @@ func newModel(sess *engine.Session, ctx context.Context) *model {
 	m.activeBackend = m.currentBackendTag()
 	m.syncScroll()
 	return m
+}
+
+func wireSlashSessionHooks(h *slash.Handler, sess *engine.Session) {
+	if h == nil || sess == nil {
+		return
+	}
+	h.Opts.ContextBreakdown = func() slash.ContextBreakdownInfo {
+		b := sess.ContextBreakdown()
+		return slash.ContextBreakdownInfo{
+			SystemPrompt: b.SystemPrompt,
+			Rules:        b.Rules,
+			Skills:       b.Skills,
+			ToolsAndMCP:  b.ToolsAndMCP,
+			Memory:       b.Memory,
+			Conversation: b.Conversation,
+			Total:        b.Total,
+			Limit:        b.Limit,
+		}
+	}
+	h.Opts.CompactHistory = sess.CompactHistory
+	h.Opts.AskEphemeral = sess.AskEphemeral
 }
 
 func messageToRenderable(msg engine.Message) uiRenderable {
@@ -405,6 +366,7 @@ func (m *model) turnElapsed() time.Duration {
 
 func (m *model) resetTurnState() {
 	m.streamingText = ""
+	m.streamingThought = ""
 	m.turnStartedAt = time.Time{}
 	m.firstTokenAt = time.Time{}
 	m.liveToolCount = 0
@@ -414,8 +376,9 @@ func (m *model) resetTurnState() {
 func (m *model) Init() tea.Cmd {
 	cmds := []tea.Cmd{
 		tickCmd(),
-		drainAsyncEvents(m.sess),
+		drainAsyncEvents(m.ctx, m.sess),
 		refreshGitStatusCmd(m.cwd()),
+		refreshFileIndexCmd(m.cwd()),
 		m.refreshLocalModelsCmd(),
 	}
 	if p := strings.TrimSpace(m.pendingInitialPrompt); p != "" {
@@ -445,7 +408,17 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
+		wrapW := maxInt(20, m.viewportWidth()-4)
+		if r, err := ui.NewArtifactRendererWithWidth(wrapW); err == nil && r != nil {
+			m.renderer = r
+		}
 		m.syncScroll()
+		return m, nil
+
+	case fileIndexMsg:
+		if msg.err == nil && msg.index != nil {
+			m.fileIndex = msg.index
+		}
 		return m, nil
 
 	case inputSubmittedMsg:
@@ -457,20 +430,20 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.activeBackend = m.currentBackendTag()
 		filtered := m.filteredLocalModels()
 		if len(filtered) == 0 {
-			m.modelCursor = 0
-		} else if m.modelFilter == "" {
+			m.modelPicker.Cursor = 0
+		} else if m.modelPicker.Filter == "" {
 			activeID := m.activeModelName()
 			for i, dm := range filtered {
 				if strings.EqualFold(dm.ID, activeID) {
-					m.modelCursor = i
+					m.modelPicker.Cursor = i
 					break
 				}
 			}
-			if m.modelCursor >= len(filtered) {
-				m.modelCursor = len(filtered) - 1
+			if m.modelPicker.Cursor >= len(filtered) {
+				m.modelPicker.Cursor = len(filtered) - 1
 			}
-		} else if m.modelCursor >= len(filtered) {
-			m.modelCursor = len(filtered) - 1
+		} else if m.modelPicker.Cursor >= len(filtered) {
+			m.modelPicker.Cursor = len(filtered) - 1
 		}
 		return m, nil
 
@@ -485,6 +458,17 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.firstTokenAt = m.now()
 		}
 		m.streamingText += msg.chunk
+		m.syncScroll()
+		return m, nil
+
+	case thoughtChunkMsg:
+		if msg.gen != 0 && msg.gen != m.turnGen {
+			return m, nil
+		}
+		if m.turnStartedAt.IsZero() {
+			m.turnStartedAt = m.now()
+		}
+		m.streamingThought += msg.chunk
 		m.syncScroll()
 		return m, nil
 
@@ -512,6 +496,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.turnCancel = nil
 		}
 		streamed := m.streamingText
+		thought := m.streamingThought
 		liveTools := m.liveToolCount
 		m.resetTurnState()
 
@@ -541,17 +526,21 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.messages = append(m.messages, uiRenderable{
 					role:     engine.RoleAssistant,
 					content:  finalResp,
+					thought:  thought,
 					duration: elapsed,
 					tokens:   estimateStreamTokens(finalResp),
 					ts:       m.now(),
 				})
+				if m.sessionMode == "plan" {
+					m.planPendingExec = true
+				}
 				if m.sess != nil {
 					_ = m.sess.SaveHistory()
 				}
 			}
 		}
 		m.syncScroll()
-		return m, tea.Batch(tickCmd(), drainAsyncEvents(m.sess), refreshGitStatusCmd(m.cwd()))
+		return m, tea.Batch(tickCmd(), drainAsyncEvents(m.ctx, m.sess), refreshGitStatusCmd(m.cwd()))
 
 	case stateMsg:
 		if m.turnGen > 0 {
@@ -580,7 +569,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			ts:      m.now(),
 		})
 		m.syncScroll()
-		return m, drainAsyncEvents(m.sess)
+		return m, drainAsyncEvents(m.ctx, m.sess)
 
 	case gitStatusMsg:
 		if msg.err == nil {
@@ -611,7 +600,15 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.syncScroll()
 			return m, nil
 		}
+		m.approvalModal.Scroll = 0
 		m.pendingApproval = &req
+		return m, nil
+
+	case askUserRequestMsg:
+		req := msg
+		m.askUserCursor = 0
+		m.askUserInput = req.defaultVal
+		m.pendingAskUser = &req
 		return m, nil
 
 	case tickMsg:
@@ -625,17 +622,19 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m *model) executeTurn(turnCtx context.Context, gen uint64, input string) {
+func (m *model) executeTurn(turnCtx context.Context, gen uint64, input string, images []string) {
 	if m.sess == nil {
-		sendTUIMsg(turnResultMsg{gen: gen, err: fmt.Errorf("session is nil")})
+		m.dispatcher.Send(turnResultMsg{gen: gen, err: fmt.Errorf("session is nil")})
 		return
 	}
 
-	sw := newTUIStreamWriterWithGen(nil, gen)
-	resp, err := m.sess.ExecuteTurn(turnCtx, input, nil, sw)
+	sw := tui.NewStreamWriter(m.dispatcher, gen, func(g uint64, chunk string) tea.Msg {
+		return streamChunkMsg{gen: g, chunk: chunk}
+	})
+	resp, err := m.sess.ExecuteTurn(turnCtx, input, images, sw)
 	m.sess.SetState(engine.StateIdle)
 
-	sendTUIMsg(turnResultMsg{gen: gen, response: resp, err: err})
+	m.dispatcher.Send(turnResultMsg{gen: gen, response: resp, err: err})
 }
 
 func (m *model) cancelActiveTurn() {
@@ -646,12 +645,17 @@ func (m *model) cancelActiveTurn() {
 	}
 	m.turnGen++
 	partial := strings.TrimSpace(m.streamingText)
+	thought := m.streamingThought
 	m.resetTurnState()
 	m.err = nil
+	if m.sess != nil {
+		m.turnStartMsgIdx = len(m.sess.GetMessages())
+	}
 	if partial != "" {
 		m.messages = append(m.messages, uiRenderable{
 			role:     engine.RoleAssistant,
 			content:  partial + "\n\n_(cancelled)_",
+			thought:  thought,
 			duration: elapsed,
 			tokens:   estimateStreamTokens(partial),
 			ts:       m.now(),
@@ -680,27 +684,64 @@ func runTUIWithInitialPrompt(sess *engine.Session, ctx context.Context, firstPro
 		tea.WithAltScreen(),
 		tea.WithMouseCellMotion(),
 	)
-	setTUIProgram(p)
-	defer setTUIProgram(nil)
+	m.dispatcher.Attach(p)
+	defer m.dispatcher.Stop()
 
 	// Wire live tool events & state transitions into Bubble Tea and silence direct
 	// stdout tool-card prints so the alternate screen buffer is never corrupted.
 	if sess != nil {
 		sess.SetOnStateChange(func(st engine.ExecutionState) {
-			sendTUIMsg(stateMsg{state: st})
+			m.dispatcher.Send(stateMsg{state: st})
 		})
 		defer sess.SetOnStateChange(nil)
 
 		if sess.Config.Executor != nil {
 			sess.Config.Executor.SetSuppressStdout(true)
 			sess.Config.Executor.SetOnToolEvent(func(ev executor.ToolExecutionResult) {
-				sendTUIMsg(toolEventMsg{result: ev})
+				m.dispatcher.Send(toolEventMsg{result: ev})
 			})
+			if !sess.Config.AutoApprove {
+				sess.Config.Executor.SetApprovalFunc(func(toolName, filePath, oldContent, newContent string) (bool, bool, error) {
+					replyCh := make(chan ApprovalDecision, 1)
+					m.dispatcher.Send(approvalRequestMsg{
+						toolName:   toolName,
+						filePath:   filePath,
+						oldContent: oldContent,
+						newContent: newContent,
+						replyCh:    replyCh,
+					})
+					select {
+					case dec := <-replyCh:
+						return dec == ApprovalApprove || dec == ApprovalAlwaysAllow, dec == ApprovalAlwaysAllow, nil
+					case <-ctx.Done():
+						return false, false, ctx.Err()
+					}
+				})
+			}
 			defer func() {
 				sess.Config.Executor.SetOnToolEvent(nil)
+				sess.Config.Executor.SetApprovalFunc(nil)
 				sess.Config.Executor.SetSuppressStdout(false)
 			}()
 		}
+
+		tools.SetAskUserFunc(func(actx context.Context, req tools.AskUserRequest) (string, error) {
+			replyCh := make(chan string, 1)
+			m.dispatcher.Send(askUserRequestMsg{
+				question:    req.Question,
+				options:     req.Options,
+				multiSelect: req.MultiSelect,
+				defaultVal:  req.Default,
+				replyCh:     replyCh,
+			})
+			select {
+			case ans := <-replyCh:
+				return ans, nil
+			case <-actx.Done():
+				return "", actx.Err()
+			}
+		})
+		defer tools.SetAskUserFunc(nil)
 	}
 
 	// Handle SIGINT/SIGTERM for graceful shutdown without leaking goroutines.
@@ -761,15 +802,17 @@ var tuiCmd = &cobra.Command{
 
 		cfgDisk, _ := config.LoadConfig()
 		resolved := router.ResolveConfig(router.ConfigInput{
+			RoutePolicy: router.RoutePolicy{
+				RoutingMode:     router.RoutingMode(rootRoutingMode),
+				LocalModel:      tuiModelName,
+				CloudModel:      tuiCloudModel,
+				LocalFastModel:  rootLocalFastModel,
+				LocalHeavyModel: rootLocalHeavyModel,
+				OpenAIBaseURL:   rootBaseURL,
+			},
 			Config:          cfgDisk,
 			LocalFlag:       rootLocal,
-			RoutingMode:     rootRoutingMode,
 			ModelFlag:       rootModel,
-			LocalModel:      tuiModelName,
-			CloudModel:      tuiCloudModel,
-			LocalFastModel:  rootLocalFastModel,
-			LocalHeavyModel: rootLocalHeavyModel,
-			OpenAIBaseURL:   rootBaseURL,
 		})
 
 		opts := SessionOptions{
@@ -801,7 +844,7 @@ var tuiCmd = &cobra.Command{
 		if sess.Config.OpenAIBaseURL == "" {
 			ollama.EnsureOllama()
 			ollamaClient := ollama.NewClient(sess.Config.OllamaBaseURL)
-			daemon := updater.NewDaemon(ollamaClient, sess.Config.LocalModelName)
+			daemon := updater.NewDaemon(ollamaClient, sess.Config.LocalModel)
 			daemon.Start()
 			defer daemon.Stop()
 		}

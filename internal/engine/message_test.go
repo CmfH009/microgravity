@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"github.com/CmfH009/microgravity/internal/router"
 	"strings"
 	"testing"
 )
@@ -89,8 +90,10 @@ func TestFormatAndParseMessagesRoundTrip_EmptyToolOutput(t *testing.T) {
 
 func TestSession_StructuredMessagesManagement(t *testing.T) {
 	sess, err := NewSession(SessionConfig{
+		RoutePolicy: router.RoutePolicy{
+			ActiveModel: "gemini-3.8-flash",
+		},
 		SessionName: "test_msg_mgmt",
-		ActiveModel: "gemini-3.8-flash",
 	})
 	if err != nil {
 		t.Fatalf("failed to create session: %v", err)

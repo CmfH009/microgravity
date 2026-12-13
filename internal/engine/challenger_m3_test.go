@@ -1,6 +1,7 @@
 package engine_test
 
 import (
+	"github.com/CmfH009/microgravity/internal/router"
 	"context"
 	"fmt"
 	"net/http"
@@ -66,11 +67,14 @@ func TestAdversarial_DualModeExecutionAndFallback(t *testing.T) {
 		t.Cleanup(server.Close)
 
 		cfg := engine.SessionConfig{
+			RoutePolicy: router.RoutePolicy{
+				RoutingMode:      "hybrid",
+				ExplicitProvider: "cloud",
+				CloudModel:   "gemini-3.8-flash",
+				ActiveModel:      "gemini-3.8-flash",
+			},
 			SessionName:      "test-dual-mode",
 			Registry:         r,
-			ExplicitProvider: "cloud",
-			CloudModelName:   "gemini-3.8-flash",
-			ActiveModel:      "gemini-3.8-flash",
 			AutoApprove:      true,
 			CoreMemory:       "<core_memory></core_memory>",
 		}

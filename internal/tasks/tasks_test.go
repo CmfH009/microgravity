@@ -2,6 +2,7 @@ package tasks
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"runtime"
 	"strings"
@@ -95,5 +96,49 @@ func TestTaskManagerBackgroundAndKill(t *testing.T) {
 	task.mu.RUnlock()
 	if status != string(StatusKilled) {
 		t.Errorf("Expected task status KILLED, got %s", status)
+	}
+}
+
+func TestTaskManagerLongOutputLineNoDeadlock(t *testing.T) {
+	tempDir := t.TempDir()
+	mgr := NewManager(tempDir, nil, nil)
+
+	// Emit a single >128KB line without newlines (previously deadlocked 64KB bufio.Scanner).
+	cmdLine := "python -c \"print('x' * 131072, end='')\""
+	if runtime.GOOS == "windows" {
+		cmdLine = "[Console]::Write('x' * 131072)"
+	}
+	res, err := mgr.Launch(context.Background(), cmdLine, tempDir, 10000, "long-line")
+	if err != nil {
+		t.Fatalf("Launch failed: %v", err)
+	}
+	if res.ExitCode != 0 {
+		t.Fatalf("Expected exit code 0, got %d (output: %q)", res.ExitCode, res.Output)
+	}
+	if len(res.Output) < 131072 {
+		t.Errorf("Expected at least 131072 bytes of output, got %d", len(res.Output))
+	}
+}
+
+func TestTaskManagerListSnapshotMarshalRace(t *testing.T) {
+	tempDir := t.TempDir()
+	mgr := NewManager(tempDir, nil, nil)
+
+	sleepCmd := "sleep 2"
+	if runtime.GOOS == "windows" {
+		sleepCmd = "Start-Sleep -Seconds 2"
+	}
+	res, err := mgr.Launch(context.Background(), sleepCmd, tempDir, 50, "snap-conv")
+	if err != nil {
+		t.Fatalf("Launch failed: %v", err)
+	}
+	defer mgr.Kill(res.TaskID)
+
+	snapshots := mgr.List()
+	if len(snapshots) != 1 {
+		t.Fatalf("Expected 1 snapshot, got %d", len(snapshots))
+	}
+	if _, err := json.MarshalIndent(snapshots, "", "  "); err != nil {
+		t.Fatalf("json.MarshalIndent failed: %v", err)
 	}
 }

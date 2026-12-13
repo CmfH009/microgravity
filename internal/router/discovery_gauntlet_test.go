@@ -129,8 +129,8 @@ func TestGauntlet_ApplyLocalDiscoveryNeverOverridesExplicitFlags(t *testing.T) {
 
 	// Case 2: Explicit --base-url must be preserved untouched
 	explicitURLCfg := ResolveConfig(ConfigInput{
-		Config:        &config.Config{},
-		OpenAIBaseURL: "http://127.0.0.1:9999/v1",
+		Config:      &config.Config{},
+		RoutePolicy: RoutePolicy{OpenAIBaseURL: "http://127.0.0.1:9999/v1"},
 	})
 	afterURL := ApplyLocalDiscovery(explicitURLCfg, disc, false)
 	if afterURL.OpenAIBaseURL != "http://127.0.0.1:9999/v1" {

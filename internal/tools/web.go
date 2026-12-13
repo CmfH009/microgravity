@@ -9,10 +9,13 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"time"
 
 	md "github.com/JohannesKaufmann/html-to-markdown"
 	"github.com/CmfH009/microgravity/internal/mcp"
 )
+
+var webHTTPClient = &http.Client{Timeout: 20 * time.Second}
 
 // RegisterWebTools registers search_web and read_url_content tools.
 func RegisterWebTools(r *Registry) {
@@ -46,7 +49,7 @@ func RegisterWebTools(r *Registry) {
 		}
 		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36")
 
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := webHTTPClient.Do(req)
 		if err != nil {
 			return fmt.Sprintf("Web search executed with query %q (offline/fallback mode).", query), nil
 		}
@@ -88,7 +91,11 @@ func RegisterWebTools(r *Registry) {
 		var sb strings.Builder
 		sb.WriteString(fmt.Sprintf("Web Search Results for %q:\n\n", query))
 		for i, res := range results {
-			sb.WriteString(fmt.Sprintf("%d. [%s](%s)\n   %s\n\n", i+1, res.Link, res.Link, res.Desc))
+			title := res.Title
+			if title == "" {
+				title = res.Link
+			}
+			sb.WriteString(fmt.Sprintf("%d. [%s](%s)\n   %s\n\n", i+1, title, res.Link, res.Desc))
 		}
 		return sb.String(), nil
 	})
@@ -126,7 +133,7 @@ func RegisterWebTools(r *Registry) {
 		}
 		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36")
 
-		resp, err := http.DefaultClient.Do(req)
+		resp, err := webHTTPClient.Do(req)
 		if err != nil {
 			return "", err
 		}

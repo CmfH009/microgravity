@@ -4,15 +4,19 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math/rand"
+	"net"
 	"net/http"
 	"os"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/CmfH009/microgravity/internal/authutil"
@@ -65,6 +69,7 @@ type InlineData struct {
 }
 
 type GeminiFunctionCall struct {
+	ID   string                 `json:"id,omitempty"`
 	Name string                 `json:"name"`
 	Args map[string]interface{} `json:"args"`
 }
@@ -76,6 +81,7 @@ type GeminiFunctionResponse struct {
 
 type Part struct {
 	Text         string              `json:"text,omitempty"`
+	Thought      bool                `json:"thought,omitempty"`
 	InlineData   *InlineData         `json:"inlineData,omitempty"`
 	FunctionCall *GeminiFunctionCall `json:"functionCall,omitempty"`
 }
@@ -86,7 +92,8 @@ type Content struct {
 }
 
 type ThinkingConfig struct {
-	ThinkingBudget int `json:"thinkingBudget,omitempty"`
+	IncludeThoughts bool `json:"includeThoughts,omitempty"`
+	ThinkingBudget  int  `json:"thinkingBudget,omitempty"`
 }
 
 type GenerationConfig struct {
@@ -128,6 +135,7 @@ type GenerateRequest struct {
 type UsageMetadata struct {
 	PromptTokenCount     int `json:"promptTokenCount"`
 	CandidatesTokenCount int `json:"candidatesTokenCount"`
+	ThoughtsTokenCount   int `json:"thoughtsTokenCount,omitempty"`
 	TotalTokenCount      int `json:"totalTokenCount"`
 }
 
@@ -290,9 +298,13 @@ func ResolveCloudModel(modelID string) string {
 	lower := strings.ToLower(strings.TrimSpace(modelID))
 	lower = strings.TrimPrefix(lower, "models/")
 
+	if strings.HasPrefix(lower, "gemini-2.5-") {
+		return lower
+	}
+
 	switch lower {
 	// Pro-tier aliases → gemini-3.1-pro-preview
-	case "gemini-3.1-pro", "gemini-3.1-pro-preview", "gemini-3-pro", "gemini-pro", "gemini-2.5-pro",
+	case "gemini-3.1-pro", "gemini-3.1-pro-preview", "gemini-3-pro", "gemini-pro",
 		"gemini-2.0-pro", "gemini-2.0-pro-exp", "pro":
 		return "gemini-3.1-pro-preview"
 
@@ -306,11 +318,11 @@ func ResolveCloudModel(modelID string) string {
 	case "gemini-3.6-flash":
 		return "gemini-3.6-flash"
 
-	case "gemini-3.5-flash", "gemini-2.5-flash":
+	case "gemini-3.5-flash":
 		return "gemini-3.8-flash"
 
 	// Flash-Lite aliases → gemini-2.0-flash-lite
-	case "gemini-3.5-flash-lite", "gemini-2.5-flash-lite", "gemini-2.0-flash-lite", "flash-lite":
+	case "gemini-3.5-flash-lite", "gemini-2.0-flash-lite", "flash-lite":
 		return "gemini-2.0-flash-lite"
 
 	// Thinking/reasoning → gemini-2.0-flash-thinking
@@ -452,7 +464,10 @@ func (c *Client) executeRequestWithRetryAuth(ctx context.Context, apiKey, bearer
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			// Network-level failures (timeouts, resets) are retryable too.
+			if isUnreachableNetworkError(err) {
+				return nil, err
+			}
+			// Transient network-level failures (timeouts, resets) are retryable.
 			lastErr = err
 		}
 
@@ -651,7 +666,10 @@ func (c *Client) GenerateWithTools(ctx context.Context, model, prompt string, im
 
 	if strings.Contains(targetModel, "thinking") {
 		reqBody.GenerationConfig = &GenerationConfig{
-			ThinkingConfig: &ThinkingConfig{ThinkingBudget: 2048},
+			ThinkingConfig: &ThinkingConfig{
+				IncludeThoughts: true,
+				ThinkingBudget:  2048,
+			},
 		}
 	}
 
@@ -682,6 +700,9 @@ func (c *Client) GenerateWithTools(ctx context.Context, model, prompt string, im
 		if reqErr != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
+			}
+			if isUnreachableNetworkError(reqErr) {
+				return nil, fmt.Errorf("network/TLS handshake or request failed: %w", reqErr)
 			}
 			lastErr = reqErr
 			continue
@@ -717,6 +738,15 @@ func (c *Client) GenerateWithTools(ctx context.Context, model, prompt string, im
 	var fullResponse strings.Builder
 	var toolCalls []cmdparse.ToolCall
 	var activeToolCall *cmdparse.ToolCall
+	var activeToolCallID string
+	inThinking := false
+	closeThinking := func() {
+		if inThinking {
+			fmt.Fprint(out, "</think>\n")
+			fullResponse.WriteString("</think>\n")
+			inThinking = false
+		}
+	}
 	scanner := bufio.NewScanner(resp.Body)
 	scanBuf := make([]byte, 1024*1024)
 	scanner.Buffer(scanBuf, 10*1024*1024) // 10MB max capacity
@@ -775,26 +805,42 @@ func (c *Client) GenerateWithTools(ctx context.Context, model, prompt string, im
 		if len(genResp.Candidates) > 0 {
 			for _, part := range genResp.Candidates[0].Content.Parts {
 				if part.Text != "" {
-					fmt.Fprint(out, part.Text)
-					fullResponse.WriteString(part.Text)
+					if part.Thought {
+						if !inThinking {
+							fmt.Fprint(out, "<think>")
+							fullResponse.WriteString("<think>")
+							inThinking = true
+						}
+						fmt.Fprint(out, part.Text)
+						fullResponse.WriteString(part.Text)
+					} else {
+						closeThinking()
+						fmt.Fprint(out, part.Text)
+						fullResponse.WriteString(part.Text)
+					}
 				}
 				if part.FunctionCall != nil {
+					closeThinking()
 					fc := part.FunctionCall
 					if fc.Name != "" {
 						if activeToolCall != nil && activeToolCall.ToolCall == "" {
 							activeToolCall.ToolCall = fc.Name
+							activeToolCallID = fc.ID
 							if activeToolCall.Arguments == nil {
 								activeToolCall.Arguments = make(map[string]interface{})
 							}
 							for k, v := range fc.Args {
 								activeToolCall.Arguments[k] = v
 							}
-						} else if activeToolCall != nil && activeToolCall.ToolCall == fc.Name {
+						} else if activeToolCall != nil && activeToolCall.ToolCall == fc.Name && shouldMergeCloudToolCall(activeToolCallID, fc.ID, activeToolCall.Arguments, fc.Args) {
 							if activeToolCall.Arguments == nil {
 								activeToolCall.Arguments = make(map[string]interface{})
 							}
 							for k, v := range fc.Args {
 								activeToolCall.Arguments[k] = v
+							}
+							if fc.ID != "" {
+								activeToolCallID = fc.ID
 							}
 						} else {
 							if activeToolCall != nil && activeToolCall.ToolCall != "" {
@@ -808,6 +854,7 @@ func (c *Client) GenerateWithTools(ctx context.Context, model, prompt string, im
 								ToolCall:  fc.Name,
 								Arguments: args,
 							}
+							activeToolCallID = fc.ID
 						}
 					} else {
 						if activeToolCall == nil {
@@ -847,6 +894,8 @@ func (c *Client) GenerateWithTools(ctx context.Context, model, prompt string, im
 		return nil, fmt.Errorf("%w: %w", ErrEmptyResponse, io.ErrUnexpectedEOF)
 	}
 
+	closeThinking()
+
 	fmt.Fprintln(out) // Final newline
 
 	// Record real token usage against the daily budget. Gemini reports usage
@@ -855,7 +904,7 @@ func (c *Client) GenerateWithTools(ctx context.Context, model, prompt string, im
 	promptTokens, completionTokens := 0, 0
 	if usage != nil && (usage.PromptTokenCount > 0 || usage.TotalTokenCount > 0) {
 		promptTokens = usage.PromptTokenCount
-		completionTokens = usage.CandidatesTokenCount
+		completionTokens = usage.CandidatesTokenCount + usage.ThoughtsTokenCount
 		if completionTokens == 0 && usage.TotalTokenCount > promptTokens {
 			completionTokens = usage.TotalTokenCount - promptTokens
 		}
@@ -878,4 +927,50 @@ func (c *Client) Generate(ctx context.Context, model, prompt string, images []st
 		return "", err
 	}
 	return res.Text, err
+}
+
+func shouldMergeCloudToolCall(activeID, incomingID string, activeArgs, incomingArgs map[string]interface{}) bool {
+	if incomingID != "" && activeID != "" {
+		return incomingID == activeID
+	}
+	if len(activeArgs) == 0 && len(incomingArgs) > 0 {
+		return true
+	}
+	if len(activeArgs) > 0 && len(incomingArgs) > 0 {
+		for k := range incomingArgs {
+			if _, exists := activeArgs[k]; exists {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func isUnreachableNetworkError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return true
+	}
+	var certInvalid x509.CertificateInvalidError
+	var certUnknown x509.UnknownAuthorityError
+	var certHost x509.HostnameError
+	var tlsRecord tls.RecordHeaderError
+	if errors.As(err, &certInvalid) || errors.As(err, &certUnknown) || errors.As(err, &certHost) || errors.As(err, &tlsRecord) {
+		return true
+	}
+	if errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ENETUNREACH) || errors.Is(err, syscall.EHOSTUNREACH) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "no such host") ||
+		strings.Contains(lower, "connection refused") ||
+		strings.Contains(lower, "actively refused") ||
+		strings.Contains(lower, "network is unreachable") ||
+		strings.Contains(lower, "no route to host") ||
+		strings.Contains(lower, "x509:") ||
+		strings.Contains(lower, "tls:")
 }

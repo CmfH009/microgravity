@@ -1,6 +1,7 @@
 package router
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -137,7 +138,7 @@ func TestResolveConfig_UnifiedPrecedenceAndBugFixes(t *testing.T) {
 		clearEnv(t)
 		res := ResolveConfig(ConfigInput{
 			Config:      &config.Config{},
-			RoutingMode: "hybrid",
+			RoutePolicy: RoutePolicy{RoutingMode: "hybrid"},
 			ModelFlag:   "gemini-3.1-pro",
 		})
 		if res.ExplicitProvider != ProviderCloud || res.CloudModel != "gemini-3.1-pro" || res.ActiveModel != "gemini-3.1-pro" {
@@ -169,12 +170,14 @@ func TestResolveConfig_UnifiedPrecedenceAndBugFixes(t *testing.T) {
 		t.Setenv("MG_LOCAL_HEAVY_MODEL", "env-heavy")
 
 		res := ResolveConfig(ConfigInput{
-			Config:          &config.Config{RoutingMode: "cloud-only", OpenAIBaseURL: "http://cfg:9999/v1"},
-			RoutingMode:     "local-only",
-			OpenAIBaseURL:   "http://flag:1234/v1",
-			ModelFlag:       "llama-3.2-3b",
-			LocalFastModel:  "flag-fast",
-			LocalHeavyModel: "",
+			Config:    &config.Config{RoutingMode: "cloud-only", OpenAIBaseURL: "http://cfg:9999/v1"},
+			ModelFlag: "llama-3.2-3b",
+			RoutePolicy: RoutePolicy{
+				RoutingMode:     "local-only",
+				OpenAIBaseURL:   "http://flag:1234/v1",
+				LocalFastModel:  "flag-fast",
+				LocalHeavyModel: "",
+			},
 		})
 		if res.RoutingMode != ModeLocalOnly {
 			t.Fatalf("RoutingMode = %q, want local-only", res.RoutingMode)
@@ -485,4 +488,62 @@ func TestRouter_PlanAndGenerate_FailoverAndIsolation(t *testing.T) {
 			t.Fatalf("expected 0 cloud hits in local-only, got %d", cloudHits)
 		}
 	})
+}
+
+func TestRouter_DefaultsToLocalOnlyAndOnFailoverBeforeFallbackStreams(t *testing.T) {
+	t.Setenv("MG_ROUTING_MODE", "")
+	r := newTestRouterWithProviders(95, Providers{}) // Even >85% RAM must stay local-only by default.
+
+	dec := r.SelectRoute("architect a distributed system with web search", "", "gemma4:e2b", "qwen2.5-coder:7b", "gemini-3.6-flash")
+	if dec.Provider != ProviderOllama || dec.Model != "qwen2.5-coder:7b" {
+		t.Fatalf("expected empty mode to default to local-only, got %+v", dec)
+	}
+
+	plan := r.Plan("architect a distributed system", RoutePolicy{
+		LocalFastModel:  "gemma4:e2b",
+		LocalHeavyModel: "qwen2.5-coder:7b",
+	})
+	if len(plan.Steps) != 1 || plan.Steps[0].Provider != ProviderOllama || plan.Steps[0].Model != "qwen2.5-coder:7b" {
+		t.Fatalf("expected local-only plan by default, got %+v", plan)
+	}
+
+	// Verify OnFailover runs after step 0 writes partial text and BEFORE step 1 begins streaming.
+	var out bytes.Buffer
+	var events []string
+	failRouter := newTestRouterWithProviders(40, Providers{
+		Cloud: ProviderFunc(func(ctx context.Context, model, prompt string, images []string, tools []mcp.Tool, w io.Writer) (*GenerateResult, error) {
+			events = append(events, "cloud_write")
+			_, _ = w.Write([]byte("broken partial "))
+			return nil, errors.New("stream aborted")
+		}),
+		Ollama: ProviderFunc(func(ctx context.Context, model, prompt string, images []string, tools []mcp.Tool, w io.Writer) (*GenerateResult, error) {
+			events = append(events, "ollama_write")
+			_, _ = w.Write([]byte("clean fallback"))
+			return &GenerateResult{Text: "clean fallback"}, nil
+		}),
+	})
+	failPlan := failRouter.Plan("design consensus", RoutePolicy{
+		RoutingMode:     ModeHybrid,
+		ActiveModel:     "gemini-3.8-flash",
+		LocalFastModel:  "gemma4:e2b",
+		LocalHeavyModel: "qwen2.5-coder:7b",
+	})
+	res, err := failRouter.Generate(context.Background(), failPlan, GenerateRequest{
+		Prompt: "design consensus",
+		Out:    &out,
+		OnFailover: func(failed, next DispatchStep, err error) {
+			events = append(events, "on_failover")
+			out.Reset()
+		},
+	})
+	if err != nil {
+		t.Fatalf("expected fallback success, got %v", err)
+	}
+	if res.Text != "clean fallback" || out.String() != "clean fallback" {
+		t.Fatalf("unexpected output after OnFailover reset: res=%q out=%q", res.Text, out.String())
+	}
+	wantEvents := []string{"cloud_write", "on_failover", "ollama_write"}
+	if len(events) != len(wantEvents) || events[0] != wantEvents[0] || events[1] != wantEvents[1] || events[2] != wantEvents[2] {
+		t.Fatalf("event order = %v, want %v", events, wantEvents)
+	}
 }

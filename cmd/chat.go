@@ -94,15 +94,17 @@ var chatCmd = &cobra.Command{
 
 		cfgDisk, _ := config.LoadConfig()
 		resolved := router.ResolveConfig(router.ConfigInput{
+			RoutePolicy: router.RoutePolicy{
+				RoutingMode:     router.RoutingMode(rootRoutingMode),
+				LocalModel:      modelName,
+				CloudModel:      cloudModel,
+				LocalFastModel:  rootLocalFastModel,
+				LocalHeavyModel: rootLocalHeavyModel,
+				OpenAIBaseURL:   rootBaseURL,
+			},
 			Config:          cfgDisk,
 			LocalFlag:       rootLocal,
-			RoutingMode:     rootRoutingMode,
 			ModelFlag:       rootModel,
-			LocalModel:      modelName,
-			CloudModel:      cloudModel,
-			LocalFastModel:  rootLocalFastModel,
-			LocalHeavyModel: rootLocalHeavyModel,
-			OpenAIBaseURL:   rootBaseURL,
 		})
 		modelName = resolved.LocalModel
 		cloudModel = resolved.CloudModel
@@ -145,12 +147,12 @@ var chatCmd = &cobra.Command{
 			}
 		} else {
 			ollama.EnsureOllama()
-			hasModel, _ := ollamaClient.HasModel(ctx, sess.Config.LocalModelName)
-			daemon := updater.NewDaemon(ollamaClient, sess.Config.LocalModelName)
+			hasModel, _ := ollamaClient.HasModel(ctx, sess.Config.LocalModel)
+			daemon := updater.NewDaemon(ollamaClient, sess.Config.LocalModel)
 			daemon.Start()
 			defer daemon.Stop()
 			if hasModel {
-				localModelStatus = sess.Config.LocalModelName
+				localModelStatus = sess.Config.LocalModel
 			}
 		}
 
@@ -274,7 +276,7 @@ var chatCmd = &cobra.Command{
 }
 
 func init() {
-	chatCmd.Flags().StringVarP(&modelName, "model", "m", "gemma:2b", "Ollama model name to use")
+	chatCmd.Flags().StringVarP(&modelName, "model", "m", "gemma4:e2b", "Ollama model name to use")
 	chatCmd.Flags().StringVarP(&baseURL, "url", "u", "http://localhost:11434", "Ollama API base URL")
 	chatCmd.Flags().StringVarP(&cloudModel, "cloud-model", "c", "gemini-3.6-flash", "Cloud Gemini model to use")
 	chatCmd.Flags().StringArrayVarP(&mcpServers, "mcp-server", "s", []string{}, "Command to start an MCP stdio server (can be used multiple times)")

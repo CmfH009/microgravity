@@ -3,9 +3,11 @@ package cloud
 import (
 	"bytes"
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/CmfH009/microgravity/internal/authutil"
 	"github.com/CmfH009/microgravity/internal/config"
@@ -308,6 +310,61 @@ func TestMCPToGeminiToolsWithRetrieval(t *testing.T) {
 	}
 	if converted[1].Type != "tool_search" {
 		t.Errorf("expected second entry type 'tool_search', got %q", converted[1].Type)
+	}
+}
+
+func TestCloud_ResolveCloudModelPreservesGemini25(t *testing.T) {
+	for _, id := range []string{"gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.5-flash-lite"} {
+		if got := ResolveCloudModel(id); got != id {
+			t.Errorf("ResolveCloudModel(%q) = %q, want %q", id, got, id)
+		}
+	}
+}
+
+func TestCloud_ConsecutiveSameNameToolCallsAndThoughts(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Write([]byte(`data: {"candidates":[{"content":{"parts":[{"text":"thinking...","thought":true}]}}]}` + "\n\n"))
+		w.Write([]byte(`data: {"candidates":[{"content":{"parts":[{"functionCall":{"name":"read_file","args":{"path":"a.go"}}}]}}]}` + "\n\n"))
+		w.Write([]byte(`data: {"candidates":[{"content":{"parts":[{"functionCall":{"name":"read_file","args":{"path":"b.go"}}}]}}]}` + "\n\n"))
+		w.Write([]byte(`data: {"candidates":[{"content":{"parts":[{"functionCall":{"name":"read_file","args":{"path":"b.go"}}}]}}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5,"thoughtsTokenCount":12,"totalTokenCount":27}}` + "\n\n"))
+	}))
+	defer server.Close()
+
+	client := NewClient()
+	client.APIKey = "test-key"
+	client.BaseURL = server.URL
+
+	var out bytes.Buffer
+	res, err := client.GenerateWithTools(context.Background(), "gemini-2.5-flash", "read files", nil, nil, &out)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if res.Text != "<think>thinking...</think>\n" {
+		t.Fatalf("res.Text = %q, want <think>thinking...</think>\\n", res.Text)
+	}
+	if len(res.ToolCalls) != 3 {
+		t.Fatalf("expected 3 distinct tool calls, got %d: %+v", len(res.ToolCalls), res.ToolCalls)
+	}
+}
+
+func TestCloud_ShortCircuitUnreachableNetworkError(t *testing.T) {
+	// Closed local server produces immediate connection refused -> must fail in 1 attempt, not 6x3=18.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	closedURL := srv.URL
+	srv.Close()
+
+	client := NewClient()
+	client.APIKey = "test-key"
+	client.BaseURL = closedURL
+
+	start := time.Now()
+	_, err := client.GenerateWithTools(context.Background(), "gemini-3.8-flash", "hi", nil, nil, io.Discard)
+	if err == nil {
+		t.Fatal("expected error for closed server")
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Fatalf("expected unreachable network error to short-circuit quickly, took %v", time.Since(start))
 	}
 }
 

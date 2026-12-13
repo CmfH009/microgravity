@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"github.com/CmfH009/microgravity/internal/router"
 	"fmt"
 	"strings"
 	"sync"
@@ -167,8 +168,10 @@ func TestAdversarial_ToolOutputDoesNotSwallowAssistant(t *testing.T) {
 
 func TestAdversarial_Concurrent_AddMessage_HighLoad_Race(t *testing.T) {
 	sess, err := NewSession(SessionConfig{
+		RoutePolicy: router.RoutePolicy{
+			ActiveModel: "gemini-3.8-flash",
+		},
 		SessionName: "adversarial_concurrent_sync",
-		ActiveModel: "gemini-3.8-flash",
 	})
 	if err != nil {
 		t.Fatalf("Failed to initialize session: %v", err)
@@ -415,8 +418,10 @@ func TestAdversarial_LettaCompilationResilience_FallbackAndCache(t *testing.T) {
 	ResetLettaMemoryCache()
 
 	sess, err := NewSession(SessionConfig{
+		RoutePolicy: router.RoutePolicy{
+			ActiveModel: "gemini-3.8-flash",
+		},
 		SessionName: "adversarial_letta_resilience",
-		ActiveModel: "gemini-3.8-flash",
 		// CoreMemory intentionally unset to force compilation / fallback resolution
 	})
 	if err != nil {
@@ -500,8 +505,10 @@ func TestAdversarial_CustomCoreMemory_OverridesCacheAndDefault(t *testing.T) {
 </core_memory>`
 
 	sess, err := NewSession(SessionConfig{
+		RoutePolicy: router.RoutePolicy{
+			ActiveModel: "gemini-3.8-flash",
+		},
 		SessionName: "custom_core_memory_test",
-		ActiveModel: "gemini-3.8-flash",
 		CoreMemory:  customXML,
 	})
 	if err != nil {

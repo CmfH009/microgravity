@@ -81,3 +81,56 @@ func TestCheckpointManager_CreateAndRewind(t *testing.T) {
 		t.Errorf("expected '# Initial', got '%s'", string(content))
 	}
 }
+
+func TestCheckpointManager_PreservesPreExistingUntrackedFiles(t *testing.T) {
+	repoDir := setupTestGitRepo(t)
+	cm := NewCheckpointManager(repoDir, "preserve-untracked")
+
+	// Create pre-existing untracked files before checkpoint.
+	envFile := filepath.Join(repoDir, ".env")
+	notesFile := filepath.Join(repoDir, "notes.txt")
+	if err := os.WriteFile(envFile, []byte("SECRET=123"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(notesFile, []byte("my personal notes"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := cm.CreateCheckpoint(1, "Before agent edit"); err != nil {
+		t.Fatalf("CreateCheckpoint failed: %v", err)
+	}
+
+	// Agent creates new untracked files in root and a new subdirectory.
+	tempFile := filepath.Join(repoDir, "agent_temp.txt")
+	nestedDir := filepath.Join(repoDir, "tmp_agent_dir")
+	nestedFile := filepath.Join(nestedDir, "scratch.txt")
+	if err := os.MkdirAll(nestedDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tempFile, []byte("temp"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(nestedFile, []byte("scratch"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := cm.Rewind(); err != nil {
+		t.Fatalf("Rewind failed: %v", err)
+	}
+
+	// Pre-existing untracked files must still exist.
+	if _, err := os.Stat(envFile); err != nil {
+		t.Errorf("expected pre-existing .env to be preserved, got %v", err)
+	}
+	if _, err := os.Stat(notesFile); err != nil {
+		t.Errorf("expected pre-existing notes.txt to be preserved, got %v", err)
+	}
+
+	// Newly created untracked files must be removed.
+	if _, err := os.Stat(tempFile); !os.IsNotExist(err) {
+		t.Errorf("expected agent_temp.txt to be removed after rewind")
+	}
+	if _, err := os.Stat(nestedFile); !os.IsNotExist(err) {
+		t.Errorf("expected nested scratch.txt to be removed after rewind")
+	}
+}

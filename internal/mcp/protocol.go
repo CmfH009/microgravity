@@ -23,10 +23,21 @@ type Error struct {
 }
 
 // MCP Specifics
+const (
+	DefaultProtocolVersion = "2025-03-26"
+	LegacyProtocolVersion  = "2024-11-05"
+)
+
 type InitializeParams struct {
 	ProtocolVersion string                 `json:"protocolVersion,omitempty"`
 	Capabilities    map[string]interface{} `json:"capabilities,omitempty"`
 	ClientInfo      ClientInfo             `json:"clientInfo"`
+}
+
+type InitializeResult struct {
+	ProtocolVersion string                 `json:"protocolVersion,omitempty"`
+	Capabilities    map[string]interface{} `json:"capabilities,omitempty"`
+	ServerInfo      ClientInfo             `json:"serverInfo,omitempty"`
 }
 
 type ClientInfo struct {
@@ -89,5 +100,36 @@ type ResourceContent struct {
 
 type ReadResourceResult struct {
 	Contents []ResourceContent `json:"contents"`
+}
+
+type PromptArgument struct {
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	Required    bool   `json:"required,omitempty"`
+}
+
+type Prompt struct {
+	Name        string           `json:"name"`
+	Description string           `json:"description,omitempty"`
+	Arguments   []PromptArgument `json:"arguments,omitempty"`
+}
+
+type ListPromptsResult struct {
+	Prompts []Prompt `json:"prompts"`
+}
+
+type GetPromptParams struct {
+	Name      string            `json:"name"`
+	Arguments map[string]string `json:"arguments,omitempty"`
+}
+
+type PromptMessage struct {
+	Role    string  `json:"role"`
+	Content Content `json:"content"`
+}
+
+type GetPromptResult struct {
+	Description string          `json:"description,omitempty"`
+	Messages    []PromptMessage `json:"messages"`
 }
 

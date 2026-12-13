@@ -101,7 +101,7 @@ func TestApplyLocalDiscovery_RebindsPersistedMagnitudeModelAcrossRestarts(t *tes
 
 	// Simulate restart where config.json saved ActiveModel = hf:... without OpenAIBaseURL.
 	resolved := ResolveConfig(ConfigInput{
-		ActiveModel: magID,
+		RoutePolicy: RoutePolicy{ActiveModel: magID},
 	})
 	applied := ApplyLocalDiscovery(resolved, disc, false)
 	if applied.ExplicitProvider != ProviderOpenAI {
@@ -127,8 +127,10 @@ func TestApplyLocalDiscovery_ClearsStaleOpenAIURLWhenSavedModelIsOllama(t *testi
 
 	// Config had stale OpenAIBaseURL from a previous Magnitude session, but active model is on Ollama.
 	resolved := ResolveConfig(ConfigInput{
-		ActiveModel:   "gemma4:e2b",
-		OpenAIBaseURL: "http://127.0.0.1:10100/inference/v1",
+		RoutePolicy: RoutePolicy{
+			ActiveModel:   "gemma4:e2b",
+			OpenAIBaseURL: "http://127.0.0.1:10100/inference/v1",
+		},
 	})
 	applied := ApplyLocalDiscovery(resolved, disc, false)
 	if applied.ExplicitProvider != ProviderOllama {
@@ -154,8 +156,10 @@ func TestApplyLocalDiscovery_HealsMissingSavedModelOnFreshInstallOrStoppedBacken
 
 	// Saved model was uninstalled / from another machine, and --model flag was NOT passed.
 	resolved := ResolveConfig(ConfigInput{
-		ActiveModel:   "deleted-model:latest",
-		OpenAIBaseURL: "http://127.0.0.1:1234/v1",
+		RoutePolicy: RoutePolicy{
+			ActiveModel:   "deleted-model:latest",
+			OpenAIBaseURL: "http://127.0.0.1:1234/v1",
+		},
 	})
 	applied := ApplyLocalDiscovery(resolved, disc, false)
 	if applied.ActiveModel != fastID || applied.OpenAIBaseURL != magURL || applied.ExplicitProvider != ProviderOpenAI {
@@ -168,4 +172,67 @@ func TestApplyLocalDiscovery_HealsMissingSavedModelOnFreshInstallOrStoppedBacken
 		t.Fatalf("explicitModelFlag=true was overwritten: got %+v", explicitApplied)
 	}
 }
+
+func TestResolveDiscoveredModel(t *testing.T) {
+	eps := DiscoveryEndpoints{
+		OllamaURL:    "http://127.0.0.1:11434",
+		MagnitudeURL: "http://127.0.0.1:10100/inference/v1",
+		LlamaNVMeURL: "http://127.0.0.1:11435/v1",
+		LMStudioURL:  "http://127.0.0.1:1234/v1",
+	}
+
+	cases := []struct {
+		name         string
+		modelID      string
+		provider     string
+		wantOK       bool
+		wantProvider string
+		wantBackend  string
+		wantBaseURL  string
+	}{
+		{"magnitude", "hf:foo/bar.gguf", "magnitude", true, ProviderOpenAI, "magnitude", eps.MagnitudeURL},
+		{"llamacpp-nvme", "qwen3-4b", "llamacpp-nvme", true, ProviderOpenAI, "llamacpp-nvme", eps.LlamaNVMeURL},
+		{"lm-studio", "llama-3.2", "LM-Studio", true, ProviderOpenAI, "lm-studio", eps.LMStudioURL},
+		{"ollama", "gemma4:e2b", "ollama", true, ProviderOllama, "ollama", eps.OllamaURL},
+		{"unknown provider", "gpt-4o", "cloud", false, "", "", ""},
+		{"empty model", "", "ollama", false, "", "", ""},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := ResolveDiscoveredModel(tc.modelID, tc.provider, eps)
+			if ok != tc.wantOK {
+				t.Fatalf("ResolveDiscoveredModel(%q, %q) ok = %v, want %v", tc.modelID, tc.provider, ok, tc.wantOK)
+			}
+			if !tc.wantOK {
+				return
+			}
+			if got.ID != tc.modelID || got.Provider != tc.wantProvider || got.Backend != tc.wantBackend || got.BaseURL != tc.wantBaseURL {
+				t.Fatalf("got %+v, want provider=%q backend=%q baseURL=%q", got, tc.wantProvider, tc.wantBackend, tc.wantBaseURL)
+			}
+		})
+	}
+}
+
+func TestDiscoverLocalModels_AutoStartFieldSupported(t *testing.T) {
+	ollamaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/tags" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"models": [{"name": "gemma4:e2b", "size": 2400000000}]}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer ollamaSrv.Close()
+
+	disc := DiscoverLocalModels(context.Background(), DiscoveryEndpoints{
+		OllamaURL: ollamaSrv.URL,
+		AutoStart: true,
+		Timeout:   time.Second,
+	})
+	if len(disc.Models) != 1 || disc.Models[0].ID != "gemma4:e2b" {
+		t.Fatalf("expected 1 model with AutoStart=true, got %+v", disc.Models)
+	}
+}
+
 

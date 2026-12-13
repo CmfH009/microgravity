@@ -114,11 +114,11 @@ func TestSessionOptions_ApplyResolvedConfig(t *testing.T) {
 	var opts SessionOptions
 	opts.ApplyResolvedConfig(resolved)
 
-	assert.Equal(t, "local-only", opts.RoutingMode)
+	assert.Equal(t, router.ModeLocalOnly, opts.RoutingMode)
 	assert.Equal(t, router.ProviderOpenAI, opts.ExplicitProvider)
 	assert.Equal(t, "hf:Qwen/Qwen4.gguf", opts.ActiveModel)
-	assert.Equal(t, "hf:Qwen/Qwen4.gguf", opts.LocalModelName)
-	assert.Equal(t, "gemini-3.6-flash", opts.CloudModelName)
+	assert.Equal(t, "hf:Qwen/Qwen4.gguf", opts.LocalModel)
+	assert.Equal(t, "gemini-3.6-flash", opts.CloudModel)
 	assert.Equal(t, "gemma4:e2b", opts.LocalFastModel)
 	assert.Equal(t, "hf:Qwen/Qwen4.gguf", opts.LocalHeavyModel)
 	assert.Equal(t, "http://127.0.0.1:10100/inference/v1", opts.OpenAIBaseURL)
@@ -148,11 +148,11 @@ func TestTUI_EscDuringLiveProgramDoesNotDeadlock(t *testing.T) {
 		tea.WithOutput(io.Discard),
 		tea.WithoutRenderer(),
 	)
-	setTUIProgram(p)
-	defer setTUIProgram(nil)
+	m.dispatcher.Attach(p)
+	defer m.dispatcher.Stop()
 
 	sess.SetOnStateChange(func(st engine.ExecutionState) {
-		sendTUIMsg(stateMsg{state: st})
+		m.dispatcher.Send(stateMsg{state: st})
 	})
 	defer sess.SetOnStateChange(nil)
 
@@ -165,7 +165,7 @@ func TestTUI_EscDuringLiveProgramDoesNotDeadlock(t *testing.T) {
 	// Trigger Esc while StateThinking, then simulate session state unwind + stale chunk + quit.
 	p.Send(tea.KeyMsg{Type: tea.KeyEsc})
 	sess.SetState(engine.StateIdle)
-	sendTUIMsg(streamChunkMsg{gen: 1, chunk: "late ghost chunk"})
+	m.dispatcher.Send(streamChunkMsg{gen: 1, chunk: "late ghost chunk"})
 	p.Send(tea.KeyMsg{Type: tea.KeyCtrlC})
 
 	select {

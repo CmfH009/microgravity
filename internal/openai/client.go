@@ -44,7 +44,7 @@ var _ router.Provider = (*Client)(nil)
 
 func newDefaultHTTPClient() *http.Client {
 	return httputil.NewClient(httputil.ClientConfig{
-		ResponseHeaderTimeout: 3 * time.Minute,
+		ResponseHeaderTimeout: 10 * time.Minute,
 	})
 }
 
@@ -432,6 +432,7 @@ func (c *Client) GenerateWithTools(ctx context.Context, model, prompt string, im
 	chunks := 0
 	validChunks := 0
 	receivedDone := false
+	receivedFinishReason := false
 	inReasoning := false
 
 	closeReasoning := func() {
@@ -484,7 +485,11 @@ func (c *Client) GenerateWithTools(ctx context.Context, model, prompt string, im
 			usage = chunk.Usage
 		}
 		if len(chunk.Choices) > 0 {
-			delta := chunk.Choices[0].Delta
+			choice := chunk.Choices[0]
+			if choice.FinishReason != nil && strings.TrimSpace(*choice.FinishReason) != "" {
+				receivedFinishReason = true
+			}
+			delta := choice.Delta
 			reasoning := delta.ReasoningContent
 			if reasoning == "" {
 				reasoning = delta.Reasoning
@@ -538,7 +543,7 @@ func (c *Client) GenerateWithTools(ctx context.Context, model, prompt string, im
 	if validChunks == 0 {
 		return nil, fmt.Errorf("%w: %w", ErrEmptyResponse, io.ErrUnexpectedEOF)
 	}
-	if !receivedDone {
+	if !receivedDone && !receivedFinishReason {
 		return nil, fmt.Errorf("openai SSE stream ended prematurely without [DONE]: %w", io.ErrUnexpectedEOF)
 	}
 	closeReasoning()

@@ -304,7 +304,7 @@ func (m *Manager) Spawn(ctx context.Context, id, role string, profile SubagentPr
 
 	subCtx, cancel := context.WithCancel(ctx)
 
-	if modelOverride == "" || modelOverride == "inherit" {
+	if modelOverride == "" {
 		switch profile {
 		case ProfileResearcher:
 			modelOverride = "flash_lite"
@@ -381,7 +381,6 @@ func (m *Manager) Spawn(ctx context.Context, id, role string, profile SubagentPr
 		var workDir string
 		cwd, _ := os.Getwd()
 		workDir = cwd
-		var wtCreated string
 
 		var res string
 		var err error
@@ -393,7 +392,11 @@ func (m *Manager) Spawn(ctx context.Context, id, role string, profile SubagentPr
 				wtPath, wtErr := wtCreator(cwd, wtName)
 				if wtErr == nil && wtPath != "" {
 					workDir = wtPath
-					wtCreated = wtName
+					if wtRemover != nil {
+						defer func(dir, name string) {
+							_ = wtRemover(dir, name)
+						}(cwd, wtName)
+					}
 				}
 			}
 
@@ -410,10 +413,6 @@ func (m *Manager) Spawn(ctx context.Context, id, role string, profile SubagentPr
 				case <-timer.C:
 					res = fmt.Sprintf("Subagent [%s] finished task (workspace: %s).", role, workDir)
 				}
-			}
-
-			if wtCreated != "" && err == nil && wtRemover != nil {
-				_ = wtRemover(cwd, wtCreated)
 			}
 		}
 

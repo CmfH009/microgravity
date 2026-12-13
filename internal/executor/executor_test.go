@@ -168,4 +168,102 @@ func TestExecutor_SuppressStdoutAndEmitToolEvent(t *testing.T) {
 	}
 }
 
+func TestExecuteToolCallsParallel_MixedSuccess(t *testing.T) {
+	registry := tools.NewRegistry()
+	eb := events.NewEventBus()
+	sched := scheduler.New()
+	defer sched.Stop()
+	tools.RegisterBuiltins(registry, eb, sched, nil, nil)
+
+	exec := New(registry, nil)
+	exec.SetSuppressStdout(true)
+	exec.SetMaxParallel(4)
+
+	calls := []cmdparse.ToolCall{
+		{ToolCall: "get_current_time", Arguments: map[string]interface{}{}},
+		{ToolCall: "non_existent_tool", Arguments: map[string]interface{}{}},
+		{ToolCall: "get_current_time", Arguments: map[string]interface{}{}},
+	}
+
+	out, allSuccess := exec.ExecuteToolCalls(context.Background(), calls, ".", nil)
+	if allSuccess {
+		t.Fatalf("expected allSuccess=false when one parallel call fails")
+	}
+	if !strings.Contains(out, "[Tool Call 1/3: get_current_time]") || !strings.Contains(out, "[Tool Call 2/3: non_existent_tool]") {
+		t.Fatalf("expected ordered tool call outputs, got: %s", out)
+	}
+}
+
+func TestExecutor_ReadOnlyPlanModeBlocksMutatingTools(t *testing.T) {
+	registry := tools.NewRegistry()
+	eb := events.NewEventBus()
+	sched := scheduler.New()
+	defer sched.Stop()
+	tools.RegisterBuiltins(registry, eb, sched, nil, nil)
+
+	exec := New(registry, nil)
+	exec.SetSuppressStdout(true)
+	exec.SetReadOnly(true)
+
+	for _, toolName := range []string{"write_to_file", "write_file", "replace_file_content", "run_command"} {
+		out, ok, _ := exec.ExecuteTool(context.Background(), toolName, map[string]interface{}{})
+		if ok {
+			t.Fatalf("expected %s to be blocked in read-only mode", toolName)
+		}
+		if !strings.Contains(out, "read-only plan mode") {
+			t.Fatalf("expected read-only error for %s, got %q", toolName, out)
+		}
+	}
+
+	out, ok, _ := exec.ExecuteTool(context.Background(), "get_current_time", map[string]interface{}{})
+	if !ok || !strings.Contains(out, "Current Date & Time") {
+		t.Fatalf("expected read-only tool get_current_time to succeed, got ok=%v out=%q", ok, out)
+	}
+}
+
+func TestExecutor_DiffApprovalHook(t *testing.T) {
+	registry := tools.NewRegistry()
+	eb := events.NewEventBus()
+	sched := scheduler.New()
+	defer sched.Stop()
+	tools.RegisterBuiltins(registry, eb, sched, nil, nil)
+
+	exec := New(registry, nil)
+	exec.SetSuppressStdout(true)
+	exec.SetAutoApprove(false)
+
+	var seenTool, seenPath, seenNew string
+	allow := false
+	always := false
+	exec.SetApprovalFunc(func(toolName, filePath, oldContent, newContent string) (bool, bool, error) {
+		seenTool = toolName
+		seenPath = filePath
+		seenNew = newContent
+		return allow, always, nil
+	})
+
+	target := t.TempDir() + "/demo.txt"
+	args := map[string]interface{}{"TargetFile": target, "CodeContent": "hello", "Overwrite": true}
+
+	// 1. Denied
+	out, ok, _ := exec.ExecuteTool(context.Background(), "write_to_file", args)
+	if ok || !strings.Contains(out, "cancelled by user") {
+		t.Fatalf("expected cancellation when approval returns false, got ok=%v out=%q", ok, out)
+	}
+	if seenTool != "write_to_file" || seenPath != target || seenNew != "hello" {
+		t.Fatalf("unexpected approval args: tool=%q path=%q new=%q", seenTool, seenPath, seenNew)
+	}
+
+	// 2. Approved with alwaysAllow=true flips AutoApprove to true
+	allow = true
+	always = true
+	_, ok, _ = exec.ExecuteTool(context.Background(), "write_to_file", args)
+	if !ok {
+		t.Fatalf("expected write_to_file to succeed when approved")
+	}
+	if !exec.AutoApprove() {
+		t.Fatalf("expected AutoApprove() to become true after alwaysAllow")
+	}
+}
+
 

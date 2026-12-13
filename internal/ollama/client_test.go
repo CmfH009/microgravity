@@ -3,8 +3,11 @@ package ollama
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/CmfH009/microgravity/internal/mcp"
@@ -135,5 +138,63 @@ func TestClient_GenerateWithTools_ThinkingFieldWrappedInThinkTags(t *testing.T) 
 	if out.String() != want+"\n" {
 		t.Fatalf("streamed out = %q, want %q", out.String(), want+"\n")
 	}
+}
+
+func TestOllama_ConsecutiveSameNameToolCallsNotMerged(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		// Two identical same-name calls without IDs -> must remain 2 distinct calls.
+		w.Write([]byte(`{"message":{"role":"assistant","tool_calls":[{"function":{"name":"read_file","arguments":{"path":"a.go"}}}]},"done":false}` + "\n"))
+		w.Write([]byte(`{"message":{"role":"assistant","tool_calls":[{"function":{"name":"read_file","arguments":{"path":"a.go"}}}]},"done":false}` + "\n"))
+		// Two same-name calls with different IDs -> must remain distinct.
+		w.Write([]byte(`{"message":{"role":"assistant","tool_calls":[{"id":"call_1","function":{"name":"list_dir","arguments":{}}}]},"done":false}` + "\n"))
+		w.Write([]byte(`{"message":{"role":"assistant","tool_calls":[{"id":"call_2","function":{"name":"list_dir","arguments":{}}}]},"done":false}` + "\n"))
+		// Fragmented call with matching ID -> must merge into 1 call.
+		w.Write([]byte(`{"message":{"role":"assistant","tool_calls":[{"id":"call_3","function":{"name":"run_command","arguments":{"CommandLine":"go test"}}}]},"done":false}` + "\n"))
+		w.Write([]byte(`{"message":{"role":"assistant","tool_calls":[{"id":"call_3","function":{"name":"run_command","arguments":{"Cwd":"."}}}]},"done":true}` + "\n"))
+	}))
+	defer server.Close()
+
+	client := NewClient(server.URL)
+	res, err := client.GenerateWithTools(context.Background(), "qwen2.5-coder:3b", "test", nil, nil, io.Discard)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(res.ToolCalls) != 5 {
+		t.Fatalf("expected 5 tool calls, got %d: %+v", len(res.ToolCalls), res.ToolCalls)
+	}
+	if res.ToolCalls[4].ToolCall != "run_command" || res.ToolCalls[4].Arguments["CommandLine"] != "go test" || res.ToolCalls[4].Arguments["Cwd"] != "." {
+		t.Fatalf("expected merged call_3 run_command, got %+v", res.ToolCalls[4])
+	}
+}
+
+func TestOllama_ChatRequestExtendedFieldsAndEnsureOllamaAtQuiet(t *testing.T) {
+	req := ChatRequest{
+		Model:    "gemma4:e2b",
+		Messages: []ChatMessage{{Role: "user", Content: "hi"}},
+		Stream:   true,
+		Format:   "json",
+		Think:    "medium",
+		Options: map[string]any{
+			"num_ctx":     16384,
+			"temperature": 0.2,
+		},
+	}
+	b, err := json.Marshal(req)
+	if err != nil {
+		t.Fatalf("marshal ChatRequest: %v", err)
+	}
+	s := string(b)
+	for _, want := range []string{`"format":"json"`, `"think":"medium"`, `"num_ctx":16384`, `"temperature":0.2`} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("expected %s in %s", want, s)
+		}
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	EnsureOllamaAt(srv.URL, true)
 }
 

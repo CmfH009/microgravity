@@ -7,9 +7,11 @@ import (
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	mgctx "github.com/CmfH009/microgravity/internal/context"
 	"github.com/CmfH009/microgravity/internal/engine"
 	"github.com/CmfH009/microgravity/internal/slash"
 	"github.com/CmfH009/microgravity/internal/ui"
+	"github.com/CmfH009/microgravity/internal/vision"
 )
 
 // preferredSlashOrder promotes the highest-frequency studio commands to the top of
@@ -47,6 +49,7 @@ var slashCommandsWithRequiredArg = map[string]bool{
 	"/memory":   true,
 	"/session":  true,
 	"/schedule": true,
+	"/btw":      true,
 }
 
 func (m *model) updateKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
@@ -67,6 +70,13 @@ func (m *model) updateKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 			m.pendingApproval = nil
 		}
+		if m.pendingAskUser != nil && m.pendingAskUser.replyCh != nil {
+			select {
+			case m.pendingAskUser.replyCh <- m.pendingAskUser.defaultVal:
+			default:
+			}
+			m.pendingAskUser = nil
+		}
 		m.quitting = true
 		return m, tea.Quit
 	}
@@ -75,13 +85,22 @@ func (m *model) updateKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if m.pendingApproval != nil {
 		return m.handleApprovalKey(key)
 	}
-	if m.showModelPicker {
+	if m.pendingAskUser != nil {
+		return m.handleAskUserKey(msg)
+	}
+	if m.btwModal != nil {
+		return m.handleBtwKey(key)
+	}
+	if m.showTaskDrawer {
+		return m.handleTaskDrawerKey(key)
+	}
+	if m.modelPicker.Open {
 		return m.handleModelPickerKey(msg)
 	}
-	if m.showSessionPicker {
+	if m.sessionPicker.Open {
 		return m.handleSessionPickerKey(msg)
 	}
-	if m.showRewindPicker {
+	if m.rewindPicker.Open {
 		return m.handleRewindPickerKey(key)
 	}
 	if m.showThemePicker {
@@ -128,9 +147,14 @@ func (m *model) updateKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 	}
 
-	// 5. Live /slash autocomplete popup navigation while typing a slash command.
+	// 5. Live /slash and @file autocomplete popup navigation.
 	if m.slashMenuActive() {
 		if next, cmd, handled := m.handleSlashMenuKey(key); handled {
+			return next, cmd
+		}
+	}
+	if m.atMenuActive() {
+		if next, cmd, handled := m.handleAtMenuKey(key); handled {
 			return next, cmd
 		}
 	}
@@ -147,6 +171,19 @@ func (m *model) handleGlobalToggleKey(key string) (tea.Model, tea.Cmd, bool) {
 	case "ctrl+s":
 		next, cmd := m.openSessionPicker()
 		return next, cmd, true
+	case "ctrl+b":
+		m.showTaskDrawer = !m.showTaskDrawer
+		m.taskCursor = 0
+		return m, nil, true
+	case "shift+tab":
+		m.cycleSessionMode()
+		return m, nil, true
+	case "alt+e":
+		if m.status == engine.StateIdle && m.planPendingExec {
+			next, cmd := m.approveAndExecutePlan()
+			return next, cmd, true
+		}
+		return m, nil, true
 	case "ctrl+t":
 		m.thinkingExpanded = !m.thinkingExpanded
 		m.syncScroll()
@@ -171,10 +208,15 @@ func (m *model) handleGlobalToggleKey(key string) (tea.Model, tea.Cmd, bool) {
 		return m, nil, true
 	case "f1":
 		m.showHelp = true
+		m.helpScroll = 0
 		return m, nil, true
 	case "tab":
 		if m.status == engine.StateIdle && m.slashMenuActive() {
 			m.acceptSlashCompletion(false)
+			return m, nil, true
+		}
+		if m.status == engine.StateIdle && m.atMenuActive() {
+			m.acceptAtCompletion()
 			return m, nil, true
 		}
 		m.toolsExpanded = !m.toolsExpanded
@@ -240,24 +282,41 @@ func (m *model) handleComposerKey(msg tea.KeyMsg, key string) (tea.Model, tea.Cm
 	switch key {
 	case "enter":
 		text := strings.TrimSpace(m.input)
+		if text == "" && len(m.pendingImages) == 0 {
+			return m, nil
+		}
 		m.input = ""
 		m.cursor = 0
 		m.historyIdx = -1
 		m.historyDraft = ""
 		m.slashCursor = 0
 		m.slashDismissed = false
-		if text == "" {
-			// In VT100/ConPTY/Bubble Tea v1, Ctrl+M sends CR (0x0D == KeyEnter).
-			// Treating empty Enter/Ctrl+M as opening the local model switcher makes
-			// Ctrl+M work seamlessly on Windows Terminal alongside Alt+M, F2, and /model.
-			return m.openModelPicker()
+		m.atCursor = 0
+		m.atDismissed = false
+		if text == "" && len(m.pendingImages) > 0 {
+			text = "Please inspect the attached image(s)."
 		}
 		if len(m.inputHistory) == 0 || m.inputHistory[len(m.inputHistory)-1] != text {
 			m.inputHistory = append(m.inputHistory, text)
 		}
 		return m.handleInput(text)
 
+	case "ctrl+v":
+		m.attachClipboardImage()
+		return m, nil
+
+	case "ctrl+w":
+		m.deletePrevWordAtCursor()
+		return m, nil
+
+	case "ctrl+k":
+		m.killToEndOfLineAtCursor()
+		return m, nil
+
 	case "up":
+		if m.moveComposerCursorVertical(-1) {
+			return m, nil
+		}
 		if len(m.inputHistory) == 0 {
 			return m, nil
 		}
@@ -272,6 +331,9 @@ func (m *model) handleComposerKey(msg tea.KeyMsg, key string) (tea.Model, tea.Cm
 		return m, nil
 
 	case "down":
+		if m.moveComposerCursorVertical(1) {
+			return m, nil
+		}
 		if m.historyIdx == -1 {
 			return m, nil
 		}
@@ -325,7 +387,8 @@ func (m *model) slashMenuActive() bool {
 	if m.status != engine.StateIdle || m.slashDismissed || m.historyIdx != -1 {
 		return false
 	}
-	if m.pendingApproval != nil || m.showModelPicker || m.showSessionPicker || m.showRewindPicker || m.showThemePicker || m.showHelp {
+	if m.pendingApproval != nil || m.pendingAskUser != nil || m.btwModal != nil || m.showTaskDrawer ||
+		m.modelPicker.Open || m.sessionPicker.Open || m.rewindPicker.Open || m.showThemePicker || m.showHelp {
 		return false
 	}
 	if !strings.HasPrefix(m.input, "/") || strings.Contains(m.input, "\n") || strings.Contains(m.input, " ") {
@@ -451,6 +514,8 @@ func (m *model) insertAtCursor(s string) {
 	m.historyIdx = -1
 	m.slashDismissed = false
 	m.slashCursor = 0
+	m.atDismissed = false
+	m.atCursor = 0
 }
 
 func (m *model) backspaceAtCursor() {
@@ -468,6 +533,8 @@ func (m *model) backspaceAtCursor() {
 	m.historyIdx = -1
 	m.slashDismissed = false
 	m.slashCursor = 0
+	m.atDismissed = false
+	m.atCursor = 0
 }
 
 func (m *model) deleteAtCursor() {
@@ -483,11 +550,255 @@ func (m *model) deleteAtCursor() {
 	m.historyIdx = -1
 	m.slashDismissed = false
 	m.slashCursor = 0
+	m.atDismissed = false
+	m.atCursor = 0
+}
+
+func (m *model) deletePrevWordAtCursor() {
+	runes := []rune(m.input)
+	cur := clampInt(m.cursor, 0, len(runes))
+	if cur == 0 {
+		return
+	}
+	pos := cur
+	for pos > 0 && (runes[pos-1] == ' ' || runes[pos-1] == '\t' || runes[pos-1] == '\n') {
+		pos--
+	}
+	for pos > 0 && runes[pos-1] != ' ' && runes[pos-1] != '\t' && runes[pos-1] != '\n' {
+		pos--
+	}
+	next := append(runes[:pos], runes[cur:]...)
+	m.input = string(next)
+	m.cursor = pos
+	m.historyIdx = -1
+	m.slashDismissed = false
+	m.atDismissed = false
+}
+
+func (m *model) killToEndOfLineAtCursor() {
+	runes := []rune(m.input)
+	cur := clampInt(m.cursor, 0, len(runes))
+	if cur >= len(runes) {
+		return
+	}
+	end := cur
+	for end < len(runes) && runes[end] != '\n' {
+		end++
+	}
+	if end == cur && runes[cur] == '\n' {
+		end = cur + 1
+	}
+	next := append(runes[:cur], runes[end:]...)
+	m.input = string(next)
+	m.historyIdx = -1
+}
+
+// moveComposerCursorVertical moves the cursor up (delta=-1) or down (delta=+1)
+// within multi-line composer input, returning false when already at the top/bottom
+// line so Up/Down can fall back to prompt history.
+func (m *model) moveComposerCursorVertical(delta int) bool {
+	if !strings.Contains(m.input, "\n") {
+		return false
+	}
+	runes := []rune(m.input)
+	cur := clampInt(m.cursor, 0, len(runes))
+
+	type lineSpan struct{ start, end int }
+	var lines []lineSpan
+	lineStart := 0
+	for i, r := range runes {
+		if r == '\n' {
+			lines = append(lines, lineSpan{start: lineStart, end: i})
+			lineStart = i + 1
+		}
+	}
+	lines = append(lines, lineSpan{start: lineStart, end: len(runes)})
+
+	curLine := 0
+	curCol := 0
+	for i, sp := range lines {
+		if cur >= sp.start && cur <= sp.end {
+			curLine = i
+			curCol = cur - sp.start
+			break
+		}
+	}
+
+	targetLine := curLine + delta
+	if targetLine < 0 || targetLine >= len(lines) {
+		return false
+	}
+	target := lines[targetLine]
+	lineLen := target.end - target.start
+	if curCol > lineLen {
+		curCol = lineLen
+	}
+	m.cursor = target.start + curCol
+	return true
+}
+
+func (m *model) atTokenAtCursor() (start, end int, query string, ok bool) {
+	runes := []rune(m.input)
+	cur := clampInt(m.cursor, 0, len(runes))
+	for i := cur - 1; i >= 0; i-- {
+		r := runes[i]
+		if r == '@' {
+			if i == 0 || runes[i-1] == ' ' || runes[i-1] == '\t' || runes[i-1] == '\n' {
+				return i, cur, string(runes[i+1 : cur]), true
+			}
+			return 0, 0, "", false
+		}
+		if r == ' ' || r == '\t' || r == '\n' {
+			return 0, 0, "", false
+		}
+	}
+	return 0, 0, "", false
+}
+
+func (m *model) atMenuActive() bool {
+	if m.status != engine.StateIdle || m.atDismissed || m.historyIdx != -1 {
+		return false
+	}
+	if m.pendingApproval != nil || m.pendingAskUser != nil || m.btwModal != nil || m.showTaskDrawer ||
+		m.modelPicker.Open || m.sessionPicker.Open || m.rewindPicker.Open || m.showThemePicker || m.showHelp {
+		return false
+	}
+	_, _, _, ok := m.atTokenAtCursor()
+	if !ok {
+		return false
+	}
+	return len(m.atSuggestions()) > 0
+}
+
+func (m *model) atSuggestions() []mgctx.FileEntry {
+	_, _, query, ok := m.atTokenAtCursor()
+	if !ok {
+		return nil
+	}
+	if m.fileIndex == nil {
+		if idx, err := mgctx.BuildFileIndex(m.cwd(), 5000); err == nil {
+			m.fileIndex = idx
+		}
+	}
+	if m.fileIndex == nil {
+		return nil
+	}
+	return m.fileIndex.Search(query, 8)
+}
+
+func (m *model) handleAtMenuKey(key string) (tea.Model, tea.Cmd, bool) {
+	matches := m.atSuggestions()
+	switch key {
+	case "esc":
+		m.atDismissed = true
+		return m, nil, true
+	case "up":
+		if m.atCursor > 0 {
+			m.atCursor--
+		} else if len(matches) > 0 {
+			m.atCursor = len(matches) - 1
+		}
+		return m, nil, true
+	case "down":
+		if m.atCursor < len(matches)-1 {
+			m.atCursor++
+		} else {
+			m.atCursor = 0
+		}
+		return m, nil, true
+	case "enter", "tab":
+		if len(matches) > 0 {
+			m.acceptAtCompletion()
+			return m, nil, true
+		}
+	}
+	return m, nil, false
+}
+
+func (m *model) acceptAtCompletion() {
+	start, end, _, ok := m.atTokenAtCursor()
+	if !ok {
+		return
+	}
+	matches := m.atSuggestions()
+	if len(matches) == 0 {
+		return
+	}
+	idx := clampInt(m.atCursor, 0, len(matches)-1)
+	chosen := "@" + matches[idx].Path + " "
+	runes := []rune(m.input)
+	ins := []rune(chosen)
+	next := make([]rune, 0, len(runes)-(end-start)+len(ins))
+	next = append(next, runes[:start]...)
+	next = append(next, ins...)
+	next = append(next, runes[end:]...)
+	m.input = string(next)
+	m.cursor = start + len(ins)
+	m.atCursor = 0
+	m.atDismissed = true
+}
+
+func (m *model) slashArgHint() string {
+	if !strings.HasPrefix(m.input, "/") || strings.Contains(m.input, "\n") {
+		return ""
+	}
+	idx := strings.IndexByte(m.input, ' ')
+	if idx == -1 {
+		return ""
+	}
+	cmdWord := strings.ToLower(strings.TrimSpace(m.input[:idx]))
+	for _, spec := range slash.Catalog() {
+		if spec.Name == cmdWord {
+			return fmt.Sprintf("%s — %s", spec.Name, spec.Description)
+		}
+	}
+	return ""
+}
+
+func (m *model) cycleSessionMode() {
+	modes := []string{"default", "plan", "accept-edits"}
+	cur := strings.ToLower(strings.TrimSpace(m.sessionMode))
+	nextMode := modes[0]
+	for i, mode := range modes {
+		if mode == cur {
+			nextMode = modes[(i+1)%len(modes)]
+			break
+		}
+	}
+	m.sessionMode = nextMode
+	if nextMode != "plan" {
+		m.planPendingExec = false
+	}
+	if m.sess != nil {
+		m.slash().Sess.SetMode(nextMode)
+	}
+	m.statusNotice = fmt.Sprintf("Mode: %s", nextMode)
+}
+
+func (m *model) approveAndExecutePlan() (tea.Model, tea.Cmd) {
+	m.planPendingExec = false
+	m.sessionMode = "default"
+	if m.sess != nil {
+		m.slash().Sess.SetMode("default")
+	}
+	m.statusNotice = "Plan approved — executing"
+	return m.handleInput("Proceed and execute the approved plan above.")
+}
+
+func (m *model) attachClipboardImage() {
+	imgPath, err := vision.ReadClipboardImage(m.ctx, "")
+	if err != nil {
+		m.statusNotice = "Clipboard: no image found"
+		return
+	}
+	m.pendingImages = append(m.pendingImages, imgPath)
+	m.statusNotice = fmt.Sprintf("Attached clipboard image #%d", len(m.pendingImages))
 }
 
 func (m *model) slash() *slash.Handler {
 	if m.slashHandler == nil {
 		m.slashHandler = newSlashHandler(m.sess, nil, true)
+		wireSlashSessionHooks(m.slashHandler, m.sess)
 	}
 	return m.slashHandler
 }
@@ -549,9 +860,9 @@ func (m *model) handleInput(text string) (tea.Model, tea.Cmd) {
 			return m, nil
 
 		case slash.ActionOpenRewindPicker:
-			m.checkpoints = slash.LoadCheckpoints(m.slash().Sess)
-			m.rewindCursor = 0
-			m.showRewindPicker = true
+			m.rewindPicker.Checkpoints = slash.LoadCheckpoints(m.slash().Sess)
+			m.rewindPicker.Cursor = 0
+			m.rewindPicker.Open = true
 			return m, nil
 
 		case slash.ActionToggleSwarm:
@@ -573,6 +884,34 @@ func (m *model) handleInput(text string) (tea.Model, tea.Cmd) {
 			if m.sess != nil {
 				m.reloadSessionMessages()
 				m.syncScroll()
+			}
+			return m, nil
+
+		case slash.ActionShowBtwModal:
+			m.btwModal = &btwModalState{
+				question: res.ActionArg,
+				answer:   res.Output,
+			}
+			return m, nil
+
+		case slash.ActionPickSkill:
+			if res.Output != "" {
+				m.messages = append(m.messages, uiRenderable{
+					role:    engine.RoleSystem,
+					name:    res.Title,
+					content: res.Output,
+					ts:      m.now(),
+				})
+				m.syncScroll()
+			}
+			return m, nil
+
+		case slash.ActionPaste:
+			if imgPath, err := vision.ReadClipboardImage(m.ctx, ""); err == nil && imgPath != "" {
+				m.pendingImages = append(m.pendingImages, imgPath)
+				m.statusNotice = fmt.Sprintf("Attached clipboard image #%d", len(m.pendingImages))
+			} else {
+				m.statusNotice = "Use Alt+Enter / Ctrl+J for multiline, or copy an image then Ctrl+V"
 			}
 			return m, nil
 
@@ -619,6 +958,9 @@ func (m *model) handleInput(text string) (tea.Model, tea.Cmd) {
 	}
 	m.err = nil
 	m.statusNotice = ""
+	m.planPendingExec = false
+	images := append([]string(nil), m.pendingImages...)
+	m.pendingImages = nil
 	m.messages = append(m.messages, uiRenderable{
 		role:    engine.RoleUser,
 		content: text,
@@ -626,6 +968,7 @@ func (m *model) handleInput(text string) (tea.Model, tea.Cmd) {
 	})
 	m.turnStartMsgIdx = len(m.sess.GetMessages())
 	m.streamingText = ""
+	m.streamingThought = ""
 	m.turnStartedAt = m.now()
 	m.firstTokenAt = time.Time{}
 	m.liveToolCount = 0
@@ -643,6 +986,6 @@ func (m *model) handleInput(text string) (tea.Model, tea.Cmd) {
 	m.turnCancel = cancel
 	m.turnGen++
 	gen := m.turnGen
-	go m.executeTurn(turnCtx, gen, text)
+	go m.executeTurn(turnCtx, gen, text, images)
 	return m, tickCmd()
 }

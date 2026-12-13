@@ -120,3 +120,16 @@ func TestRenderDiffApprovalModal_NoChangesAndTruncation(t *testing.T) {
 	largeModal := RenderDiffApprovalModal("write_file", "big.txt", oldBuf.String(), newBuf.String(), 80)
 	assert.Contains(t, largeModal, "more diff lines")
 }
+
+func TestRenderDiffApprovalModalWindow_Scrolling(t *testing.T) {
+	var oldBuf, newBuf strings.Builder
+	for i := 1; i <= 40; i++ {
+		oldBuf.WriteString(fmt.Sprintf("old line %02d\n", i))
+		newBuf.WriteString(fmt.Sprintf("new line %02d\n", i))
+	}
+	page1 := RenderDiffApprovalModalWindow("write_file", "big.txt", oldBuf.String(), newBuf.String(), 80, 15, 0)
+	page2 := RenderDiffApprovalModalWindow("write_file", "big.txt", oldBuf.String(), newBuf.String(), 80, 15, 20)
+	assert.Contains(t, page1, "showing lines 1-6")
+	assert.Contains(t, page2, "showing lines 21-26")
+	assert.NotEqual(t, page1, page2)
+}

@@ -11,6 +11,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	mgctx "github.com/CmfH009/microgravity/internal/context"
 	"github.com/CmfH009/microgravity/internal/engine"
 	"github.com/CmfH009/microgravity/internal/router"
 	"github.com/CmfH009/microgravity/internal/subagent"
@@ -54,11 +55,11 @@ func (m *model) activeModelName() string {
 	if m.sess.Config.ActiveModel != "" {
 		return m.sess.Config.ActiveModel
 	}
-	if m.sess.Config.CloudModelName != "" {
-		return m.sess.Config.CloudModelName
+	if m.sess.Config.CloudModel != "" {
+		return m.sess.Config.CloudModel
 	}
-	if m.sess.Config.LocalModelName != "" {
-		return m.sess.Config.LocalModelName
+	if m.sess.Config.LocalModel != "" {
+		return m.sess.Config.LocalModel
 	}
 	return "default"
 }
@@ -249,18 +250,41 @@ func tickCmd() tea.Cmd {
 	})
 }
 
-func drainAsyncEvents(sess *engine.Session) tea.Cmd {
+func drainAsyncEvents(ctx context.Context, sess *engine.Session) tea.Cmd {
 	if sess == nil || sess.AsyncEvents == nil {
 		return nil
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	return func() tea.Msg {
 		select {
-		case ev := <-sess.AsyncEvents:
-			return asyncEventMsg{event: ev}
-		default:
+		case <-ctx.Done():
 			return nil
+		case ev, ok := <-sess.AsyncEvents:
+			if !ok {
+				return nil
+			}
+			return asyncEventMsg{event: ev}
 		}
 	}
+}
+
+func refreshFileIndexCmd(root string) tea.Cmd {
+	return func() tea.Msg {
+		idx, err := mgctx.BuildFileIndex(root, 5000)
+		return fileIndexMsg{index: idx, err: err}
+	}
+}
+
+func (m *model) turnCount() int {
+	count := 0
+	for _, msg := range m.messages {
+		if msg.role == engine.RoleUser {
+			count++
+		}
+	}
+	return count
 }
 
 func lipStyle(role ui.ThemeRole) lipgloss.Style {
@@ -273,12 +297,35 @@ func wrapText(text string, width int) string {
 	}
 	var lines []string
 	for _, para := range strings.Split(text, "\n") {
+		if para == "" {
+			lines = append(lines, "")
+			continue
+		}
 		runes := []rune(para)
 		for len(runes) > width {
-			lines = append(lines, string(runes[:width]))
-			runes = runes[width:]
+			splitAt := -1
+			for i := width; i > 0; i-- {
+				if runes[i-1] == ' ' || runes[i-1] == '\t' {
+					splitAt = i
+					break
+				}
+			}
+			if splitAt > 0 {
+				line := strings.TrimRight(string(runes[:splitAt]), " \t")
+				lines = append(lines, line)
+				rest := runes[splitAt:]
+				for len(rest) > 0 && (rest[0] == ' ' || rest[0] == '\t') {
+					rest = rest[1:]
+				}
+				runes = rest
+			} else {
+				lines = append(lines, string(runes[:width]))
+				runes = runes[width:]
+			}
 		}
-		lines = append(lines, string(runes))
+		if len(runes) > 0 {
+			lines = append(lines, string(runes))
+		}
 	}
 	return strings.Join(lines, "\n")
 }

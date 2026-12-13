@@ -40,10 +40,13 @@ type Client struct {
 	cmd        *exec.Cmd
 	stdin      io.WriteCloser
 	stdout     io.ReadCloser
-	started    bool
-	readDone   chan struct{}
-	httpClient *http.Client
-	writeMu    sync.Mutex
+	started           bool
+	readDone          chan struct{}
+	httpClient        *http.Client
+	sessionID         string
+	protocolVersion   string
+	serverSupportsPrompts bool
+	writeMu           sync.Mutex
 
 	reqID     int
 	reqMutex  sync.Mutex
@@ -102,6 +105,20 @@ func (c *Client) SetHeaders(headers map[string]string) {
 		cp[k] = v
 	}
 	c.headers = cp
+}
+
+// SessionID returns the negotiated Mcp-Session-Id for Streamable HTTP connections.
+func (c *Client) SessionID() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.sessionID
+}
+
+// ProtocolVersion returns the negotiated MCP protocol version.
+func (c *Client) ProtocolVersion() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.protocolVersion
 }
 
 func (c *Client) Start(ctx context.Context) error {
@@ -341,9 +358,16 @@ func (c *Client) sendRequest(ctx context.Context, method string, params interfac
 			return nil, err
 		}
 		httpReq.Header.Set("Content-Type", "application/json")
+		httpReq.Header.Set("Accept", "application/json, text/event-stream")
 		c.mu.Lock()
 		for k, v := range c.headers {
 			httpReq.Header.Set(k, v)
+		}
+		if c.sessionID != "" {
+			httpReq.Header.Set("Mcp-Session-Id", c.sessionID)
+		}
+		if c.protocolVersion != "" {
+			httpReq.Header.Set("Mcp-Protocol-Version", c.protocolVersion)
 		}
 		httpClient := c.httpClient
 		c.mu.Unlock()
@@ -356,6 +380,28 @@ func (c *Client) sendRequest(ctx context.Context, method string, params interfac
 			return nil, err
 		}
 		defer resp.Body.Close()
+
+		if sid := strings.TrimSpace(resp.Header.Get("Mcp-Session-Id")); sid != "" {
+			c.mu.Lock()
+			c.sessionID = sid
+			c.mu.Unlock()
+		}
+
+		ct := strings.ToLower(resp.Header.Get("Content-Type"))
+		if strings.Contains(ct, "text/event-stream") {
+			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+				body, _ := io.ReadAll(io.LimitReader(resp.Body, maxStdioFrameBytes))
+				return nil, fmt.Errorf("MCP HTTP error %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+			}
+			r, sseErr := parseSSEResponse(resp.Body, id)
+			if sseErr != nil {
+				return nil, sseErr
+			}
+			if r.Error != nil {
+				return nil, fmt.Errorf("rpc error: %s (code %d)", r.Error.Message, r.Error.Code)
+			}
+			return r, nil
+		}
 
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxStdioFrameBytes))
 		if readErr != nil {
@@ -456,12 +502,32 @@ func (c *Client) Initialize() error {
 
 func (c *Client) InitializeContext(ctx context.Context) error {
 	params := InitializeParams{
-		ProtocolVersion: "2024-11-05",
+		ProtocolVersion: DefaultProtocolVersion,
 		Capabilities:    map[string]interface{}{},
 		ClientInfo:      ClientInfo{Name: "microgravity", Version: "1.1.0"},
 	}
-	_, err := c.sendRequest(ctx, "initialize", params)
-	return err
+	resp, err := c.sendRequest(ctx, "initialize", params)
+	if err != nil {
+		return err
+	}
+	negotiated := DefaultProtocolVersion
+	supportsPrompts := false
+	if resp != nil && len(resp.Result) > 0 {
+		var res InitializeResult
+		if json.Unmarshal(resp.Result, &res) == nil {
+			if strings.TrimSpace(res.ProtocolVersion) != "" {
+				negotiated = strings.TrimSpace(res.ProtocolVersion)
+			}
+			if res.Capabilities != nil {
+				_, supportsPrompts = res.Capabilities["prompts"]
+			}
+		}
+	}
+	c.mu.Lock()
+	c.protocolVersion = negotiated
+	c.serverSupportsPrompts = supportsPrompts
+	c.mu.Unlock()
+	return nil
 }
 
 func (c *Client) ListTools() ([]Tool, error) {
@@ -530,10 +596,44 @@ func (c *Client) ReadResourceContext(ctx context.Context, uri string) ([]Resourc
 	return res.Contents, nil
 }
 
+func (c *Client) ListPrompts() ([]Prompt, error) {
+	return c.ListPromptsContext(context.Background())
+}
+
+func (c *Client) ListPromptsContext(ctx context.Context) ([]Prompt, error) {
+	resp, err := c.sendRequest(ctx, "prompts/list", nil)
+	if err != nil {
+		return nil, err
+	}
+	var res ListPromptsResult
+	if err := json.Unmarshal(resp.Result, &res); err != nil {
+		return nil, err
+	}
+	return res.Prompts, nil
+}
+
+func (c *Client) GetPrompt(name string, args map[string]string) (*GetPromptResult, error) {
+	return c.GetPromptContext(context.Background(), name, args)
+}
+
+func (c *Client) GetPromptContext(ctx context.Context, name string, args map[string]string) (*GetPromptResult, error) {
+	params := GetPromptParams{Name: name, Arguments: args}
+	resp, err := c.sendRequest(ctx, "prompts/get", params)
+	if err != nil {
+		return nil, err
+	}
+	var res GetPromptResult
+	if err := json.Unmarshal(resp.Result, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
 type InspectSummary struct {
 	Command   string     `json:"command"`
 	Tools     []Tool     `json:"tools"`
 	Resources []Resource `json:"resources"`
+	Prompts   []Prompt   `json:"prompts,omitempty"`
 	Status    string     `json:"status"`
 }
 
@@ -566,6 +666,22 @@ func (c *Client) Inspect(ctx context.Context) (*InspectSummary, error) {
 		resources = []Resource{}
 	}
 
+	c.mu.Lock()
+	supportsPrompts := c.serverSupportsPrompts
+	c.mu.Unlock()
+
+	prompts := []Prompt{}
+	if supportsPrompts {
+		var pErr error
+		prompts, pErr = c.ListPromptsContext(ctx)
+		if pErr != nil {
+			if ctx.Err() != nil || c.isClosed() {
+				return nil, fmt.Errorf("failed to list mcp prompts: %w", pErr)
+			}
+			prompts = []Prompt{}
+		}
+	}
+
 	cmdLabel := c.command
 	if c.url != "" {
 		cmdLabel = c.url
@@ -575,6 +691,74 @@ func (c *Client) Inspect(ctx context.Context) (*InspectSummary, error) {
 		Command:   cmdLabel,
 		Tools:     tools,
 		Resources: resources,
+		Prompts:   prompts,
 		Status:    "READY",
 	}, nil
+}
+
+func parseSSEResponse(body io.Reader, expectedID int) (*Response, error) {
+	scanner := bufio.NewScanner(body)
+	scanner.Buffer(make([]byte, 64*1024), maxStdioFrameBytes)
+
+	var dataBuf strings.Builder
+	var fallback *Response
+
+	flushEvent := func() (*Response, bool) {
+		raw := strings.TrimSpace(dataBuf.String())
+		dataBuf.Reset()
+		if raw == "" || raw == "[DONE]" {
+			return nil, false
+		}
+		var msg rpcIncoming
+		if err := json.Unmarshal([]byte(raw), &msg); err != nil {
+			return nil, false
+		}
+		if msg.Method != "" || msg.ID == nil {
+			return nil, false
+		}
+		r := Response{
+			JSONRPC: msg.JSONRPC,
+			ID:      *msg.ID,
+			Result:  msg.Result,
+			Error:   msg.Error,
+		}
+		if r.ID == expectedID {
+			return &r, true
+		}
+		if fallback == nil {
+			fallback = &r
+		}
+		return nil, false
+	}
+
+	for scanner.Scan() {
+		line := scanner.Text()
+		if strings.TrimSpace(line) == "" {
+			if r, ok := flushEvent(); ok {
+				return r, nil
+			}
+			continue
+		}
+		if strings.HasPrefix(line, ":") {
+			continue
+		}
+		if strings.HasPrefix(line, "data:") {
+			payload := strings.TrimPrefix(line, "data:")
+			payload = strings.TrimPrefix(payload, " ")
+			if dataBuf.Len() > 0 {
+				dataBuf.WriteByte('\n')
+			}
+			dataBuf.WriteString(payload)
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("MCP SSE stream read error: %w", err)
+	}
+	if r, ok := flushEvent(); ok {
+		return r, nil
+	}
+	if fallback != nil {
+		return fallback, nil
+	}
+	return nil, fmt.Errorf("MCP SSE stream ended without a JSON-RPC response")
 }

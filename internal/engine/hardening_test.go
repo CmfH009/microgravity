@@ -92,11 +92,14 @@ func TestTurn_CloudQuotaExhaustedFailoverToOllama(t *testing.T) {
 			})
 
 			sess, err := engine.NewSession(engine.SessionConfig{
+				RoutePolicy: router.RoutePolicy{
+					RoutingMode:      "hybrid",
+					ExplicitProvider: tc.explicitProvider,
+					CloudModel:   "gemini-3.8-flash",
+					ActiveModel:      "gemini-3.8-flash",
+					LocalModel:   "gemma4:e2b",
+				},
 				SessionName:      "failover-test",
-				ExplicitProvider: tc.explicitProvider,
-				CloudModelName:   "gemini-3.8-flash",
-				ActiveModel:      "gemini-3.8-flash",
-				LocalModelName:   "gemma4:e2b",
 				CoreMemory:       "<core_memory></core_memory>",
 				Providers: router.Providers{
 					Cloud:  fakeCloud,
@@ -130,11 +133,14 @@ func TestTurn_CloudAndOllamaBothFail_PreservesBothErrors(t *testing.T) {
 	isolateEngineTestEnv(t)
 
 	sess, err := engine.NewSession(engine.SessionConfig{
+		RoutePolicy: router.RoutePolicy{
+			RoutingMode:      "hybrid",
+			ExplicitProvider: "cloud",
+			CloudModel:   "gemini-3.8-flash",
+			ActiveModel:      "gemini-3.8-flash",
+			LocalModel:   "gemma4:e2b",
+		},
 		SessionName:      "both-fail-test",
-		ExplicitProvider: "cloud",
-		CloudModelName:   "gemini-3.8-flash",
-		ActiveModel:      "gemini-3.8-flash",
-		LocalModelName:   "gemma4:e2b",
 		CoreMemory:       "<core_memory></core_memory>",
 		Providers: router.Providers{
 			Cloud: router.ProviderFunc(func(ctx context.Context, model, prompt string, images []string, tools []mcp.Tool, out io.Writer) (*router.GenerateResult, error) {
@@ -168,6 +174,9 @@ func TestTurn_AutoRoutingSimpleDoesNotLoopOllamaTwice(t *testing.T) {
 
 	var ollamaHits, cloudHits int32
 	sess, err := engine.NewSession(engine.SessionConfig{
+		RoutePolicy: router.RoutePolicy{
+			RoutingMode: "hybrid",
+		},
 		SessionName: "no-double-ollama",
 		CoreMemory:  "<core_memory></core_memory>",
 		Providers: router.Providers{
@@ -206,8 +215,11 @@ func TestTurn_ContextCancellationNoFailoverAndNoPostReturnWrites(t *testing.T) {
 	cloudStarted := make(chan struct{})
 
 	sess, err := engine.NewSession(engine.SessionConfig{
+		RoutePolicy: router.RoutePolicy{
+			RoutingMode:      "hybrid",
+			ExplicitProvider: "cloud",
+		},
 		SessionName:      "cancel-no-failover",
-		ExplicitProvider: "cloud",
 		CoreMemory:       "<core_memory></core_memory>",
 		Providers: router.Providers{
 			Cloud: router.ProviderFunc(func(ctx context.Context, model, prompt string, images []string, tools []mcp.Tool, out io.Writer) (*router.GenerateResult, error) {
@@ -258,8 +270,11 @@ func TestTurn_BoundedMaxTurns(t *testing.T) {
 
 	var calls int32
 	sess, err := engine.NewSession(engine.SessionConfig{
+		RoutePolicy: router.RoutePolicy{
+			RoutingMode:      "hybrid",
+			ExplicitProvider: "cloud",
+		},
 		SessionName:      "max-turns",
-		ExplicitProvider: "cloud",
 		Registry:         reg,
 		MaxTurns:         3,
 		CoreMemory:       "<core_memory></core_memory>",
@@ -295,8 +310,11 @@ func TestTurn_AsyncEventPreemptsLLMWithoutRace(t *testing.T) {
 	eb := events.NewEventBus()
 
 	sess, err := engine.NewSession(engine.SessionConfig{
+		RoutePolicy: router.RoutePolicy{
+			RoutingMode:      "hybrid",
+			ExplicitProvider: "cloud",
+		},
 		SessionName:      "async-race",
-		ExplicitProvider: "cloud",
 		EventBus:         eb,
 		CoreMemory:       "<core_memory></core_memory>",
 		Providers: router.Providers{
@@ -462,13 +480,15 @@ func TestTurn_LocalOnlyMultiTierOllamaRouting(t *testing.T) {
 			var modelsMu sync.Mutex
 
 			sess, err := engine.NewSession(engine.SessionConfig{
+				RoutePolicy: router.RoutePolicy{
+					RoutingMode:      "local-only",
+					ExplicitProvider: tc.explicitProv,
+					LocalFastModel:   "gemma4:e2b",
+					LocalHeavyModel:  tc.localHeavy,
+					CloudModel:   "gemini-3.6-flash",
+					ActiveModel:      "gemini-3.6-flash",
+				},
 				SessionName:      "local-only-tiers",
-				RoutingMode:      "local-only",
-				ExplicitProvider: tc.explicitProv,
-				LocalFastModel:   "gemma4:e2b",
-				LocalHeavyModel:  tc.localHeavy,
-				CloudModelName:   "gemini-3.6-flash",
-				ActiveModel:      "gemini-3.6-flash",
 				CoreMemory:       "<core_memory></core_memory>",
 				Providers: router.Providers{
 					Cloud: router.ProviderFunc(func(ctx context.Context, model, prompt string, images []string, tools []mcp.Tool, out io.Writer) (*router.GenerateResult, error) {
@@ -523,9 +543,11 @@ func TestTurn_ExplicitOllamaNeverCallsCloud(t *testing.T) {
 
 	var cloudHits int32
 	sess, err := engine.NewSession(engine.SessionConfig{
+		RoutePolicy: router.RoutePolicy{
+			ExplicitProvider: "ollama",
+			LocalModel:   "gemma4:e2b",
+		},
 		SessionName:      "explicit-ollama-no-cloud",
-		ExplicitProvider: "ollama",
-		LocalModelName:   "gemma4:e2b",
 		CoreMemory:       "<core_memory></core_memory>",
 		Providers: router.Providers{
 			Cloud: router.ProviderFunc(func(ctx context.Context, model, prompt string, images []string, tools []mcp.Tool, out io.Writer) (*router.GenerateResult, error) {
@@ -573,11 +595,13 @@ func TestTurn_OpenAICompatibleLocalEndpointDispatch(t *testing.T) {
 	})
 
 	sess, err := engine.NewSession(engine.SessionConfig{
+		RoutePolicy: router.RoutePolicy{
+			RoutingMode:   "local-only",
+			OpenAIBaseURL: "http://127.0.0.1:1234/v1",
+			OpenAIModel:   "llama-3.2-3b-instruct",
+		},
 		SessionName:   "openai-local-dispatch",
-		RoutingMode:   "local-only",
-		OpenAIBaseURL: "http://127.0.0.1:1234/v1",
 		OpenAIAPIKey:  "local-key",
-		OpenAIModel:   "llama-3.2-3b-instruct",
 		Registry:      reg,
 		CoreMemory:    "<core_memory></core_memory>",
 		Providers: router.Providers{
@@ -639,9 +663,11 @@ func TestTurn_SetRoutingModeConcurrent_Race(t *testing.T) {
 	isolateEngineTestEnv(t)
 
 	sess, err := engine.NewSession(engine.SessionConfig{
+		RoutePolicy: router.RoutePolicy{
+			RoutingMode:    "local-only",
+			LocalFastModel: "gemma4:e2b",
+		},
 		SessionName:    "routing-mode-race",
-		RoutingMode:    "local-only",
-		LocalFastModel: "gemma4:e2b",
 		CoreMemory:     "<core_memory></core_memory>",
 		Providers: router.Providers{
 			Ollama: router.ProviderFunc(func(ctx context.Context, model, prompt string, images []string, tools []mcp.Tool, out io.Writer) (*router.GenerateResult, error) {
@@ -681,9 +707,11 @@ func TestTurn_LocalActiveModel_HybridNeverCallsCloud(t *testing.T) {
 	var mu sync.Mutex
 
 	sess, err := engine.NewSession(engine.SessionConfig{
+		RoutePolicy: router.RoutePolicy{
+			ActiveModel: "orbit-thinker:latest",
+			RoutingMode: "hybrid",
+		},
 		SessionName: "local-active-model-hybrid",
-		ActiveModel: "orbit-thinker:latest",
-		RoutingMode: "hybrid",
 		CoreMemory:  "<core_memory></core_memory>",
 		Providers: router.Providers{
 			Cloud: router.ProviderFunc(func(ctx context.Context, model, prompt string, images []string, tools []mcp.Tool, out io.Writer) (*router.GenerateResult, error) {
@@ -740,9 +768,11 @@ func TestTurn_NoSpuriousAutoToolWithoutPlaceholder(t *testing.T) {
 
 	var ollamaHits int32
 	sess, err := engine.NewSession(engine.SessionConfig{
+		RoutePolicy: router.RoutePolicy{
+			ActiveModel: "gemma4:e2b",
+			RoutingMode: "local-only",
+		},
 		SessionName: "no-spurious-autotool",
-		ActiveModel: "gemma4:e2b",
-		RoutingMode: "local-only",
 		Registry:    reg,
 		CoreMemory:  "<core_memory></core_memory>",
 		Providers: router.Providers{
@@ -781,8 +811,10 @@ func TestExecuteTurn_MemoryRecallPersistenceAndSingleVisionPass(t *testing.T) {
 	t.Run("nil MemoryStore is a clean no-op", func(t *testing.T) {
 		var seenPrompt string
 		sess, err := engine.NewSession(engine.SessionConfig{
+			RoutePolicy: router.RoutePolicy{
+				RoutingMode: "local-only",
+			},
 			SessionName: "nil-mem-test",
-			RoutingMode: "local-only",
 			CoreMemory:  "<core_memory></core_memory>",
 			MemoryStore: nil,
 			Providers: router.Providers{
@@ -819,8 +851,10 @@ func TestExecuteTurn_MemoryRecallPersistenceAndSingleVisionPass(t *testing.T) {
 
 		// Session 1: persist a domain-specific turn via ExecuteTurn
 		sess1, err := engine.NewSession(engine.SessionConfig{
+			RoutePolicy: router.RoutePolicy{
+				RoutingMode: "local-only",
+			},
 			SessionName: "sess-1",
-			RoutingMode: "local-only",
 			CoreMemory:  "<core_memory></core_memory>",
 			MemoryStore: store,
 			Providers: router.Providers{
@@ -842,8 +876,10 @@ func TestExecuteTurn_MemoryRecallPersistenceAndSingleVisionPass(t *testing.T) {
 		// Session 2: a fresh session querying the same topic must receive recalled memory context
 		var recalledPrompt string
 		sess2, err := engine.NewSession(engine.SessionConfig{
+			RoutePolicy: router.RoutePolicy{
+				RoutingMode: "local-only",
+			},
 			SessionName: "sess-2",
-			RoutingMode: "local-only",
 			CoreMemory:  "<core_memory></core_memory>",
 			MemoryStore: store,
 			Providers: router.Providers{
@@ -872,8 +908,10 @@ func TestExecuteTurn_MemoryRecallPersistenceAndSingleVisionPass(t *testing.T) {
 		// Verify trivial prompt does NOT trigger memory injection
 		var trivialPrompt string
 		sess3, err := engine.NewSession(engine.SessionConfig{
+			RoutePolicy: router.RoutePolicy{
+				RoutingMode: "local-only",
+			},
 			SessionName: "sess-3",
-			RoutingMode: "local-only",
 			CoreMemory:  "<core_memory></core_memory>",
 			MemoryStore: store,
 			Providers: router.Providers{
@@ -906,8 +944,10 @@ func TestExecuteTurn_MemoryRecallPersistenceAndSingleVisionPass(t *testing.T) {
 		var gotImages []string
 		var gotPrompt string
 		sess, err := engine.NewSession(engine.SessionConfig{
+			RoutePolicy: router.RoutePolicy{
+				RoutingMode: "local-only",
+			},
 			SessionName: "vision-pass-test",
-			RoutingMode: "local-only",
 			CoreMemory:  "<core_memory></core_memory>",
 			Providers: router.Providers{
 				Ollama: router.ProviderFunc(func(ctx context.Context, model, prompt string, images []string, tools []mcp.Tool, out io.Writer) (*router.GenerateResult, error) {

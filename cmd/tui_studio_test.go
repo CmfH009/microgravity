@@ -13,6 +13,7 @@ import (
 	"github.com/CmfH009/microgravity/internal/engine"
 	"github.com/CmfH009/microgravity/internal/executor"
 	"github.com/CmfH009/microgravity/internal/router"
+	"github.com/CmfH009/microgravity/internal/tui"
 	"github.com/CmfH009/microgravity/internal/sessions"
 	"github.com/CmfH009/microgravity/internal/ui"
 	"github.com/spf13/cobra"
@@ -125,7 +126,7 @@ func TestRootCmd_DefaultsToBubbleTeaTUIAndPreservesChatAndPrint(t *testing.T) {
 
 func TestTUI_CompactWelcomeScreen(t *testing.T) {
 	sess := newTestTUISession(t, "")
-	sess.Config.RoutingMode = string(router.ModeLocalOnly)
+	sess.Config.RoutingMode = router.ModeLocalOnly
 	sess.Config.ActiveModel = "hf:AtomicChat/LFM3-1.7B-Uncensored-GGUF/LFM3-1.7B-Uncensored-AD-Q6_K.gguf"
 	sess.Config.OpenAIBaseURL = "http://127.0.0.1:10100/inference/v1"
 	sess.Config.ExplicitProvider = router.ProviderOpenAI
@@ -152,7 +153,8 @@ func TestTUI_CompactWelcomeScreen(t *testing.T) {
 	assert.Contains(t, view, "magnitude")
 	assert.Contains(t, view, "2 local")
 	assert.Contains(t, view, "master")
-	assert.Contains(t, view, "Ctrl+M")
+	assert.Contains(t, view, "Alt+M")
+	assert.Contains(t, view, "F2")
 	assertTUINoEmoji(t, "welcome screen", view)
 
 	// Once a message arrives, welcome screen gives way to conversation
@@ -167,9 +169,9 @@ func TestTUI_CtrlM_LocalModelSwitcherAndFilter(t *testing.T) {
 	isolateCmdTestEnv(t)
 
 	sess := newTestTUISession(t, "")
-	sess.Config.RoutingMode = string(router.ModeLocalOnly)
+	sess.Config.RoutingMode = router.ModeLocalOnly
 	sess.Config.ActiveModel = "gemma4:e2b"
-	sess.Config.LocalModelName = "gemma4:e2b"
+	sess.Config.LocalModel = "gemma4:e2b"
 
 	discovered := router.LocalDiscovery{
 		Models: []router.DiscoveredModel{
@@ -204,9 +206,9 @@ func TestTUI_CtrlM_LocalModelSwitcherAndFilter(t *testing.T) {
 	}
 	m.Update(tea.WindowSizeMsg{Width: 110, Height: 30})
 
-	// Open with Ctrl+M and execute returned discovery cmd synchronously
-	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyCtrlM})
-	assert.True(t, m.showModelPicker)
+	// Open with Alt+M and execute returned discovery cmd synchronously
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'m'}, Alt: true})
+	assert.True(t, m.modelPicker.Open)
 	require.NotNil(t, cmd)
 	m.Update(cmd())
 
@@ -221,15 +223,15 @@ func TestTUI_CtrlM_LocalModelSwitcherAndFilter(t *testing.T) {
 
 	// Typing 'q', 'w', 'e', 'n' must filter (and NOT quit the modal on 'q'!)
 	typeTextIntoModel(m, "qwen")
-	assert.True(t, m.showModelPicker)
-	assert.Equal(t, "qwen", m.modelFilter)
+	assert.True(t, m.modelPicker.Open)
+	assert.Equal(t, "qwen", m.modelPicker.Filter)
 	filtered := m.filteredLocalModels()
 	require.Len(t, filtered, 1)
 	assert.Equal(t, "llamacpp-nvme", filtered[0].Backend)
 
 	// Press Enter to immediately switch session model & endpoint
 	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	assert.False(t, m.showModelPicker)
+	assert.False(t, m.modelPicker.Open)
 	assert.Equal(t, discovered.Models[2].ID, sess.Config.ActiveModel)
 	assert.Equal(t, "http://127.0.0.1:11435/v1", sess.Config.OpenAIBaseURL)
 	assert.Equal(t, router.ProviderOpenAI, sess.Config.ExplicitProvider)
@@ -240,27 +242,32 @@ func TestTUI_CtrlM_LocalModelSwitcherAndFilter(t *testing.T) {
 	assert.NotContains(t, afterView, "hf:ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF")
 
 	// Esc closes without changing active model
-	m.Update(tea.KeyMsg{Type: tea.KeyCtrlM})
-	assert.True(t, m.showModelPicker)
+	m.Update(tea.KeyMsg{Type: tea.KeyF2})
+	assert.True(t, m.modelPicker.Open)
 	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
-	assert.False(t, m.showModelPicker)
+	assert.False(t, m.modelPicker.Open)
 	assert.Equal(t, discovered.Models[2].ID, sess.Config.ActiveModel)
+
+	// Empty Enter must be a no-op (must NOT hijack Enter to open model picker)
+	m.input = ""
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	assert.False(t, m.modelPicker.Open, "empty Enter must be a no-op, not open model picker")
 
 	// Alt+M and F2 open model switcher even when draft text is present in composer
 	typeTextIntoModel(m, "draft prompt")
 	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'m'}, Alt: true})
-	assert.True(t, m.showModelPicker, "Alt+M must open local model switcher even with composer draft")
+	assert.True(t, m.modelPicker.Open, "Alt+M must open local model switcher even with composer draft")
 	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
-	assert.False(t, m.showModelPicker)
+	assert.False(t, m.modelPicker.Open)
 	assert.Equal(t, "draft prompt", m.input)
 
 	m.Update(tea.KeyMsg{Type: tea.KeyF2})
-	assert.True(t, m.showModelPicker, "F2 must open local model switcher")
+	assert.True(t, m.modelPicker.Open, "F2 must open local model switcher")
 	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
 
 	// /model with no args opens the same local model switcher overlay
 	m.handleInput("/model")
-	assert.True(t, m.showModelPicker, "/model with no args must open local model switcher")
+	assert.True(t, m.modelPicker.Open, "/model with no args must open local model switcher")
 	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
 }
 
@@ -274,7 +281,7 @@ func TestTUI_SlashAutocompletePopupAndFooter(t *testing.T) {
 	initialView := m.View()
 	assert.Contains(t, initialView, "Enter send")
 	assert.Contains(t, initialView, "Alt+Enter newline")
-	assert.Contains(t, initialView, "Ctrl+M models")
+	assert.Contains(t, initialView, "Alt+M")
 	assert.Contains(t, initialView, "Ctrl+O tools")
 	assert.Contains(t, initialView, "/ commands")
 
@@ -414,7 +421,7 @@ func TestTUI_Gauntlet_ResponsiveWidthsAndZeroEmojiAcrossAllModes(t *testing.T) {
 	for _, dim := range widths {
 		t.Run(dim.name, func(t *testing.T) {
 			sess := newTestTUISession(t, "")
-			sess.Config.RoutingMode = string(router.ModeLocalOnly)
+			sess.Config.RoutingMode = router.ModeLocalOnly
 			sess.Config.ActiveModel = longModelID
 			sess.Config.OpenAIBaseURL = "http://127.0.0.1:10100/inference/v1"
 			sess.Config.ExplicitProvider = router.ProviderOpenAI
@@ -470,11 +477,11 @@ func TestTUI_Gauntlet_ResponsiveWidthsAndZeroEmojiAcrossAllModes(t *testing.T) {
 			assert.Contains(t, vChat, "read_file")
 
 			// 4. Ctrl+M Model Picker
-			m.showModelPicker = true
+			m.modelPicker.Open = true
 			vModels := m.View()
 			assertTUINoEmoji(t, dim.name+"/models", vModels)
 			assert.Contains(t, vModels, "LFM3 1.7B Uncensored")
-			m.showModelPicker = false
+			m.modelPicker.Open = false
 
 			// 5. Theme Picker
 			m.showThemePicker = true
@@ -484,11 +491,11 @@ func TestTUI_Gauntlet_ResponsiveWidthsAndZeroEmojiAcrossAllModes(t *testing.T) {
 			m.showThemePicker = false
 
 			// 6. Rewind Picker
-			m.showRewindPicker = true
+			m.rewindPicker.Open = true
 			vRewind := m.View()
 			assertTUINoEmoji(t, dim.name+"/rewind", vRewind)
 			assert.Contains(t, vRewind, "REWIND CHECKPOINT PICKER")
-			m.showRewindPicker = false
+			m.rewindPicker.Open = false
 
 			// 7. Swarm split pane
 			m.showSwarm = true
@@ -513,7 +520,7 @@ func TestTUI_Gauntlet_ResponsiveWidthsAndZeroEmojiAcrossAllModes(t *testing.T) {
 			m.showHelp = true
 			vHelp := m.View()
 			assertTUINoEmoji(t, dim.name+"/help", vHelp)
-			assert.Contains(t, vHelp, "Ctrl+M")
+			assert.Contains(t, vHelp, "Alt+M")
 			m.showHelp = false
 
 			// 10. Confirm view never produces absurd horizontal bloat on narrow widths
@@ -659,7 +666,7 @@ func TestTUI_SessionPickerModalFilterSwitchAndCreate(t *testing.T) {
 
 	// 1. Open via /sessions slash command
 	m.handleInput("/sessions")
-	assert.True(t, m.showSessionPicker, "/sessions must open interactive session picker")
+	assert.True(t, m.sessionPicker.Open, "/sessions must open interactive session picker")
 	v := m.View()
 	assertTUINoEmoji(t, "session-picker", v)
 	assert.Contains(t, v, "SESSIONS")
@@ -670,19 +677,19 @@ func TestTUI_SessionPickerModalFilterSwitchAndCreate(t *testing.T) {
 		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
 	}
 	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	assert.False(t, m.showSessionPicker)
+	assert.False(t, m.sessionPicker.Open)
 	assert.Equal(t, "orbit-audit", sess.Config.SessionName)
 
 	// 3. Open via Ctrl+S, type a brand-new session name, press Enter to create & switch
 	m.Update(tea.KeyMsg{Type: tea.KeyCtrlS})
-	assert.True(t, m.showSessionPicker, "Ctrl+S must open session picker")
+	assert.True(t, m.sessionPicker.Open, "Ctrl+S must open session picker")
 	for _, r := range "sprint-42" {
 		m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
 	}
 	vCreate := m.View()
 	assert.Contains(t, vCreate, "sprint-42")
 	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	assert.False(t, m.showSessionPicker)
+	assert.False(t, m.sessionPicker.Open)
 	assert.Equal(t, "sprint-42", sess.Config.SessionName)
 }
 
@@ -727,6 +734,194 @@ func TestTUI_SlashCopyCodeAndExportMarkdown(t *testing.T) {
 	assert.Contains(t, md, "Write two snippets")
 	assert.Contains(t, md, "fmt.Println(1)")
 	assert.NotContains(t, md, "ignored", "default /export must strip <think> blocks")
+}
+
+func TestTUI_DrainAsyncEventsBlockingAndCancel(t *testing.T) {
+	sess := newTestTUISession(t, "")
+	ctx, cancel := context.WithCancel(context.Background())
+	cmd := drainAsyncEvents(ctx, sess)
+	require.NotNil(t, cmd)
+
+	done := make(chan tea.Msg, 1)
+	go func() {
+		done <- cmd()
+	}()
+
+	// Sending an async event wakes the blocked cmd immediately.
+	sess.AsyncEvents <- engine.AsyncEvent{Topic: "timer", Payload: "fired"}
+	select {
+	case msg := <-done:
+		ev, ok := msg.(asyncEventMsg)
+		require.True(t, ok)
+		assert.Equal(t, "timer", ev.event.Topic)
+		assert.Equal(t, "fired", ev.event.Payload)
+	case <-time.After(2 * time.Second):
+		t.Fatal("drainAsyncEvents did not wake on AsyncEvents")
+	}
+
+	// Cancelling context unblocks without hanging.
+	cmd2 := drainAsyncEvents(ctx, sess)
+	done2 := make(chan tea.Msg, 1)
+	go func() {
+		done2 <- cmd2()
+	}()
+	cancel()
+	select {
+	case msg := <-done2:
+		assert.Nil(t, msg)
+	case <-time.After(2 * time.Second):
+		t.Fatal("drainAsyncEvents did not unblock on ctx.Done()")
+	}
+}
+
+func TestTUI_DispatcherCoalescesStreamChunksInOrder(t *testing.T) {
+	d := tui.NewDispatcher(coalesceTUIMsg)
+	d.Send(streamChunkMsg{gen: 1, chunk: "hello "})
+	d.Send(streamChunkMsg{gen: 1, chunk: "world"})
+	d.Send(thoughtChunkMsg{gen: 1, chunk: "step 1 "})
+	d.Send(thoughtChunkMsg{gen: 1, chunk: "step 2"})
+	d.Send(streamChunkMsg{gen: 2, chunk: "next"})
+
+	require.Equal(t, 3, d.QueueLen())
+	got := make([]tea.Msg, 0, 3)
+	done := make(chan struct{})
+	d.AttachSender(func(msg tea.Msg) {
+		got = append(got, msg)
+		if len(got) == 3 {
+			close(done)
+		}
+	})
+	defer d.Stop()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for coalesced messages")
+	}
+	assert.Equal(t, streamChunkMsg{gen: 1, chunk: "hello world"}, got[0])
+	assert.Equal(t, thoughtChunkMsg{gen: 1, chunk: "step 1 step 2"}, got[1])
+	assert.Equal(t, streamChunkMsg{gen: 2, chunk: "next"}, got[2])
+}
+
+func TestTUI_WrapTextWordBoundaryAndComposerEditing(t *testing.T) {
+	wrapped := wrapText("hello world from microgravity", 12)
+	assert.Equal(t, "hello world\nfrom\nmicrogravity", wrapped)
+
+	sess := newTestTUISession(t, "")
+	m := newModel(sess, context.Background())
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	m.inputHistory = []string{"previous-cmd"}
+
+	// Multi-line Up/Down moves cursor within lines before recalling history.
+	m.input = "line1\nline2"
+	m.cursor = len([]rune(m.input)) // end of line2
+	m.Update(tea.KeyMsg{Type: tea.KeyUp})
+	assert.Equal(t, "line1\nline2", m.input)
+	assert.Equal(t, 5, m.cursor) // end of line1
+
+	// Up again from first line recalls history.
+	m.Update(tea.KeyMsg{Type: tea.KeyUp})
+	assert.Equal(t, "previous-cmd", m.input)
+
+	// Ctrl+W deletes previous word; Ctrl+K kills to end of line.
+	m.input = "alpha beta gamma"
+	m.cursor = len([]rune("alpha beta "))
+	m.Update(tea.KeyMsg{Type: tea.KeyCtrlW})
+	assert.Equal(t, "alpha gamma", m.input)
+	m.Update(tea.KeyMsg{Type: tea.KeyCtrlK})
+	assert.Equal(t, "alpha ", m.input)
+
+	// Slash argument hint stays visible after space.
+	m.input = "/plan "
+	m.cursor = len([]rune(m.input))
+	assert.Contains(t, m.View(), "/plan —")
+
+	// Long multi-line composer is capped at 6 visible lines.
+	m.input = "1\n2\n3\n4\n5\n6\n7\n8\n9"
+	m.cursor = len([]rune(m.input))
+	vpH := m.viewportHeightFor(100, 30)
+	assert.GreaterOrEqual(t, vpH, 15)
+}
+
+func TestTUI_AtFilePicker_ShiftTabMode_Thought_Images_TaskDrawer_And_Btw(t *testing.T) {
+	isolateCmdTestEnv(t)
+	tmp := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(tmp, "cmd"), 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(tmp, "cmd", "tui.go"), []byte("package cmd\n"), 0644))
+
+	sess := newTestTUISession(t, "")
+	sess.Config.Cwd = tmp
+	m := newModel(sess, context.Background())
+	m.Update(tea.WindowSizeMsg{Width: 120, Height: 30})
+
+	// @ fuzzy file picker popup + completion
+	m.input = "inspect @tuigo"
+	m.cursor = len([]rune(m.input))
+	assert.True(t, m.atMenuActive())
+	assert.Contains(t, m.View(), "Files (")
+	m.Update(tea.KeyMsg{Type: tea.KeyTab})
+	assert.Equal(t, "inspect @cmd/tui.go ", m.input)
+
+	// Shift+Tab mode cycling: default -> plan -> accept-edits -> default
+	assert.Equal(t, "default", m.sessionMode)
+	m.Update(tea.KeyMsg{Type: tea.KeyShiftTab})
+	assert.Equal(t, "plan", m.sessionMode)
+	assert.Contains(t, m.View(), "[PLAN]")
+	m.Update(tea.KeyMsg{Type: tea.KeyShiftTab})
+	assert.Equal(t, "accept-edits", m.sessionMode)
+	assert.Contains(t, m.View(), "[ACCEPT-EDITS]")
+	m.Update(tea.KeyMsg{Type: tea.KeyShiftTab})
+	assert.Equal(t, "default", m.sessionMode)
+
+	// Clipboard image chips
+	m.pendingImages = []string{filepath.Join(tmp, "clip.png")}
+	assert.Contains(t, m.View(), "[img #1]")
+
+	// Thought chunks & Ctrl+T toggle
+	m.status = engine.StateThinking
+	m.Update(thoughtChunkMsg{chunk: "pondering architecture"})
+	assert.Contains(t, m.View(), "Thinking")
+	m.Update(tea.KeyMsg{Type: tea.KeyCtrlT})
+	assert.True(t, m.thinkingExpanded)
+	assert.Contains(t, m.View(), "pondering architecture")
+
+	// Esc cancellation syncs turnStartMsgIdx
+	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	assert.Equal(t, engine.StateIdle, m.status)
+	assert.Equal(t, len(sess.GetMessages()), m.turnStartMsgIdx)
+
+	// Turns counter counts only RoleUser messages, and statusNotice renders even with messages
+	m.messages = []uiRenderable{
+		{role: engine.RoleUser, content: "hi"},
+		{role: engine.RoleTool, name: "read_file", content: "ok", success: true},
+		{role: engine.RoleAssistant, content: "hello"},
+	}
+	m.statusNotice = "Mode: plan"
+	v := m.View()
+	assert.Contains(t, v, "Turns:1")
+	assert.Contains(t, v, "Mode: plan")
+
+	// Ctrl+B task drawer
+	m.Update(tea.KeyMsg{Type: tea.KeyCtrlB})
+	assert.True(t, m.showTaskDrawer)
+	assert.Contains(t, m.View(), "BACKGROUND TASKS")
+	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	assert.False(t, m.showTaskDrawer)
+
+	// askUserRequestMsg modal
+	replyCh := make(chan string, 1)
+	m.Update(askUserRequestMsg{question: "Pick a mode?", options: []string{"fast", "safe"}, replyCh: replyCh})
+	assert.Contains(t, m.View(), "INPUT REQUESTED")
+	m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	assert.Equal(t, "safe", <-replyCh)
+	assert.Nil(t, m.pendingAskUser)
+
+	// /btw ephemeral modal
+	m.btwModal = &btwModalState{question: "what is 2+2?", answer: "4"}
+	assert.Contains(t, m.View(), "/btw EPHEMERAL ANSWER")
+	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	assert.Nil(t, m.btwModal)
 }
 
 

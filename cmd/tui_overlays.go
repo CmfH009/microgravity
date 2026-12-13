@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/CmfH009/microgravity/internal/sessions"
 	"github.com/CmfH009/microgravity/internal/slash"
 	"github.com/CmfH009/microgravity/internal/subagent"
+	"github.com/CmfH009/microgravity/internal/tasks"
 	"github.com/CmfH009/microgravity/internal/ui"
 )
 
@@ -55,28 +57,41 @@ func applyFilterListKey(key string, runes []rune, filter *string, cursor *int, c
 func (m *model) handleApprovalKey(key string) (tea.Model, tea.Cmd) {
 	switch key {
 	case "a":
+		m.approvalModal.Scroll = 0
 		m.resolveApproval(ApprovalApprove)
 	case "r", "esc":
+		m.approvalModal.Scroll = 0
 		m.resolveApproval(ApprovalReject)
 	case "A":
 		if m.alwaysAllowTools == nil {
 			m.alwaysAllowTools = make(map[string]bool)
 		}
 		m.alwaysAllowTools[m.pendingApproval.toolName] = true
+		m.approvalModal.Scroll = 0
 		m.resolveApproval(ApprovalAlwaysAllow)
+	case "up", "k":
+		if m.approvalModal.Scroll > 0 {
+			m.approvalModal.Scroll--
+		}
+	case "down", "j":
+		m.approvalModal.Scroll++
+	case "pgup":
+		m.approvalModal.Scroll = maxInt(0, m.approvalModal.Scroll-10)
+	case "pgdown":
+		m.approvalModal.Scroll += 10
 	}
 	return m, nil
 }
 
 func (m *model) openModelPicker() (tea.Model, tea.Cmd) {
-	m.showModelPicker = true
-	m.showSessionPicker = false
-	m.modelFilter = ""
-	m.modelCursor = 0
+	m.modelPicker.Open = true
+	m.sessionPicker.Open = false
+	m.modelPicker.Filter = ""
+	m.modelPicker.Cursor = 0
 	activeID := m.activeModelName()
 	for i, dm := range m.discoveredLocal.Models {
 		if strings.EqualFold(dm.ID, activeID) {
-			m.modelCursor = i
+			m.modelPicker.Cursor = i
 			break
 		}
 	}
@@ -88,15 +103,15 @@ func (m *model) handleModelPickerKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	filtered := m.filteredLocalModels()
 	switch key {
 	case "esc":
-		m.showModelPicker = false
-		m.modelFilter = ""
+		m.modelPicker.Open = false
+		m.modelPicker.Filter = ""
 		return m, nil
 	case "ctrl+r":
 		return m, m.refreshLocalModelsCmd()
 	case "enter":
 		return m.applySelectedLocalModel()
 	default:
-		applyFilterListKey(key, msg.Runes, &m.modelFilter, &m.modelCursor, len(filtered))
+		applyFilterListKey(key, msg.Runes, &m.modelPicker.Filter, &m.modelPicker.Cursor, len(filtered))
 		return m, nil
 	}
 }
@@ -106,7 +121,7 @@ func (m *model) filteredLocalModels() []router.DiscoveredModel {
 	if len(all) == 0 {
 		return nil
 	}
-	query := strings.ToLower(strings.TrimSpace(m.modelFilter))
+	query := strings.ToLower(strings.TrimSpace(m.modelPicker.Filter))
 	if query == "" {
 		return all
 	}
@@ -136,12 +151,12 @@ func (m *model) filteredLocalModels() []router.DiscoveredModel {
 
 func (m *model) applySelectedLocalModel() (tea.Model, tea.Cmd) {
 	filtered := m.filteredLocalModels()
-	m.showModelPicker = false
-	m.modelFilter = ""
+	m.modelPicker.Open = false
+	m.modelPicker.Filter = ""
 	if len(filtered) == 0 {
 		return m, nil
 	}
-	idx := clampInt(m.modelCursor, 0, len(filtered)-1)
+	idx := clampInt(m.modelPicker.Cursor, 0, len(filtered)-1)
 	chosen := filtered[idx]
 
 	if m.sess != nil {
@@ -183,8 +198,8 @@ func (m *model) renderModelPicker(width, height int) string {
 	countBadge := lipStyle(ui.RoleTextMuted).Render(fmt.Sprintf("(%d/%d)", len(filtered), len(all)))
 	sb.WriteString(title + "  " + countBadge + "\n")
 
-	filterDisplay := lipStyle(ui.RoleText).Render(m.modelFilter) + lipgloss.NewStyle().Reverse(true).Render(" ")
-	if m.modelFilter == "" {
+	filterDisplay := lipStyle(ui.RoleText).Render(m.modelPicker.Filter) + lipgloss.NewStyle().Reverse(true).Render(" ")
+	if m.modelPicker.Filter == "" {
 		filterDisplay = lipgloss.NewStyle().Reverse(true).Render(" ") + lipStyle(ui.RoleTextMuted).Render("type to filter by name or engine (ollama, magnitude, nvme)...")
 	}
 	sb.WriteString(lipStyle(ui.RolePrimary).Bold(true).Render("› ") + filterDisplay + "\n")
@@ -196,11 +211,11 @@ func (m *model) renderModelPicker(width, height int) string {
 		if len(all) == 0 {
 			sb.WriteString(lipStyle(ui.RoleTextMuted).Render("No running local model servers detected. Start Ollama or Magnitude, then press Ctrl+R.") + "\n")
 		} else {
-			sb.WriteString(lipStyle(ui.RoleTextMuted).Render(fmt.Sprintf("No local models match %q.", m.modelFilter)) + "\n")
+			sb.WriteString(lipStyle(ui.RoleTextMuted).Render(fmt.Sprintf("No local models match %q.", m.modelPicker.Filter)) + "\n")
 		}
 	} else {
 		maxVisible := maxInt(4, minInt(12, height-9))
-		cursor := clampInt(m.modelCursor, 0, len(filtered)-1)
+		cursor := clampInt(m.modelPicker.Cursor, 0, len(filtered)-1)
 		start := 0
 		if cursor >= maxVisible {
 			start = cursor - maxVisible + 1
@@ -244,10 +259,10 @@ func (m *model) renderModelPicker(width, height int) string {
 }
 
 func (m *model) openSessionPicker() (tea.Model, tea.Cmd) {
-	m.showSessionPicker = true
-	m.showModelPicker = false
-	m.sessionFilter = ""
-	m.sessionCursor = 0
+	m.sessionPicker.Open = true
+	m.modelPicker.Open = false
+	m.sessionPicker.Filter = ""
+	m.sessionPicker.Cursor = 0
 
 	var list []sessions.SessionInfo
 	if m.listSessionsFn != nil {
@@ -275,10 +290,10 @@ func (m *model) openSessionPicker() (tea.Model, tea.Cmd) {
 		}
 		return list[i].Name < list[j].Name
 	})
-	m.sessionList = list
-	for i, s := range m.sessionList {
+	m.sessionPicker.List = list
+	for i, s := range m.sessionPicker.List {
 		if strings.EqualFold(s.Name, active) {
-			m.sessionCursor = i
+			m.sessionPicker.Cursor = i
 			break
 		}
 	}
@@ -290,24 +305,24 @@ func (m *model) handleSessionPickerKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	filtered := m.filteredSessions()
 	switch key {
 	case "esc":
-		m.showSessionPicker = false
-		m.sessionFilter = ""
+		m.sessionPicker.Open = false
+		m.sessionPicker.Filter = ""
 		return m, nil
 	case "enter":
 		return m.applySelectedSession()
 	default:
-		applyFilterListKey(key, msg.Runes, &m.sessionFilter, &m.sessionCursor, len(filtered))
+		applyFilterListKey(key, msg.Runes, &m.sessionPicker.Filter, &m.sessionPicker.Cursor, len(filtered))
 		return m, nil
 	}
 }
 
 func (m *model) filteredSessions() []sessions.SessionInfo {
-	q := strings.ToLower(strings.TrimSpace(m.sessionFilter))
+	q := strings.ToLower(strings.TrimSpace(m.sessionPicker.Filter))
 	if q == "" {
-		return m.sessionList
+		return m.sessionPicker.List
 	}
-	out := make([]sessions.SessionInfo, 0, len(m.sessionList))
-	for _, s := range m.sessionList {
+	out := make([]sessions.SessionInfo, 0, len(m.sessionPicker.List))
+	for _, s := range m.sessionPicker.List {
 		hay := strings.ToLower(s.Name + " " + s.Snippet)
 		if strings.Contains(hay, q) {
 			out = append(out, s)
@@ -330,13 +345,13 @@ func sanitizeSessionNameInput(raw string) string {
 
 func (m *model) applySelectedSession() (tea.Model, tea.Cmd) {
 	filtered := m.filteredSessions()
-	rawFilter := strings.TrimSpace(m.sessionFilter)
-	m.showSessionPicker = false
-	m.sessionFilter = ""
+	rawFilter := strings.TrimSpace(m.sessionPicker.Filter)
+	m.sessionPicker.Open = false
+	m.sessionPicker.Filter = ""
 
 	target := ""
 	if len(filtered) > 0 {
-		idx := clampInt(m.sessionCursor, 0, len(filtered)-1)
+		idx := clampInt(m.sessionPicker.Cursor, 0, len(filtered)-1)
 		target = filtered[idx].Name
 	} else if sanitized := sanitizeSessionNameInput(rawFilter); sanitized != "" {
 		target = sanitized
@@ -364,7 +379,7 @@ func (m *model) renderSessionPicker(width, height int) string {
 	boxW := minInt(maxInt(52, width-4), 92)
 	innerW := maxInt(36, boxW-6)
 
-	all := m.sessionList
+	all := m.sessionPicker.List
 	filtered := m.filteredSessions()
 	active := m.activeSessionName()
 
@@ -373,15 +388,15 @@ func (m *model) renderSessionPicker(width, height int) string {
 	countBadge := lipStyle(ui.RoleTextMuted).Render(fmt.Sprintf("(%d/%d)", len(filtered), len(all)))
 	sb.WriteString(title + "  " + countBadge + "\n")
 
-	filterDisplay := lipStyle(ui.RoleText).Render(m.sessionFilter) + lipgloss.NewStyle().Reverse(true).Render(" ")
-	if m.sessionFilter == "" {
+	filterDisplay := lipStyle(ui.RoleText).Render(m.sessionPicker.Filter) + lipgloss.NewStyle().Reverse(true).Render(" ")
+	if m.sessionPicker.Filter == "" {
 		filterDisplay = lipgloss.NewStyle().Reverse(true).Render(" ") + lipStyle(ui.RoleTextMuted).Render("filter sessions or type a new name to create...")
 	}
 	sb.WriteString(lipStyle(ui.RolePrimary).Bold(true).Render("› ") + filterDisplay + "\n")
 	sb.WriteString(lipStyle(ui.RoleSeparator).Render(strings.Repeat("─", innerW)) + "\n")
 
 	if len(filtered) == 0 {
-		if newName := sanitizeSessionNameInput(m.sessionFilter); newName != "" {
+		if newName := sanitizeSessionNameInput(m.sessionPicker.Filter); newName != "" {
 			sb.WriteString(lipStyle(ui.RolePrimary).Bold(true).Render("› + ") +
 				lipStyle(ui.RoleText).Bold(true).Render("Create & switch to "+newName) + "\n")
 		} else {
@@ -389,7 +404,7 @@ func (m *model) renderSessionPicker(width, height int) string {
 		}
 	} else {
 		maxVisible := maxInt(4, minInt(12, height-9))
-		cursor := clampInt(m.sessionCursor, 0, len(filtered)-1)
+		cursor := clampInt(m.sessionPicker.Cursor, 0, len(filtered)-1)
 		start := 0
 		if cursor >= maxVisible {
 			start = cursor - maxVisible + 1
@@ -435,16 +450,16 @@ func (m *model) renderSessionPicker(width, height int) string {
 func (m *model) handleRewindPickerKey(key string) (tea.Model, tea.Cmd) {
 	switch key {
 	case "esc", "q":
-		m.showRewindPicker = false
+		m.rewindPicker.Open = false
 		return m, nil
 	case "up", "k":
-		if m.rewindCursor > 0 {
-			m.rewindCursor--
+		if m.rewindPicker.Cursor > 0 {
+			m.rewindPicker.Cursor--
 		}
 		return m, nil
 	case "down", "j":
-		if m.rewindCursor < len(m.checkpoints)-1 {
-			m.rewindCursor++
+		if m.rewindPicker.Cursor < len(m.rewindPicker.Checkpoints)-1 {
+			m.rewindPicker.Cursor++
 		}
 		return m, nil
 	case "enter":
@@ -455,12 +470,12 @@ func (m *model) handleRewindPickerKey(key string) (tea.Model, tea.Cmd) {
 }
 
 func (m *model) applySelectedCheckpoint() (tea.Model, tea.Cmd) {
-	m.showRewindPicker = false
-	if len(m.checkpoints) == 0 || m.rewindCursor < 0 || m.rewindCursor >= len(m.checkpoints) {
+	m.rewindPicker.Open = false
+	if len(m.rewindPicker.Checkpoints) == 0 || m.rewindPicker.Cursor < 0 || m.rewindPicker.Cursor >= len(m.rewindPicker.Checkpoints) {
 		return m, nil
 	}
 
-	selected := m.checkpoints[m.rewindCursor]
+	selected := m.rewindPicker.Checkpoints[m.rewindPicker.Cursor]
 	if restoreErr := slash.RestoreCheckpoint(m.slash().Sess, selected); restoreErr != nil {
 		m.err = restoreErr
 		return m, nil
@@ -485,13 +500,22 @@ func (m *model) renderRewindPicker(width, height int) string {
 	sb.WriteString(lipStyle(ui.RoleHighlight).Bold(true).Render("◆ REWIND CHECKPOINT PICKER") + "\n")
 	sb.WriteString(lipStyle(ui.RoleSeparator).Render(strings.Repeat("─", maxInt(20, innerW))) + "\n")
 
-	if len(m.checkpoints) == 0 {
+	if len(m.rewindPicker.Checkpoints) == 0 {
 		sb.WriteString(lipStyle(ui.RoleTextMuted).Render("No git checkpoints found for this session.") + "\n")
 	} else {
-		for i, cp := range m.checkpoints {
+		maxVisible := maxInt(4, minInt(12, height-9))
+		cursor := clampInt(m.rewindPicker.Cursor, 0, len(m.rewindPicker.Checkpoints)-1)
+		start := 0
+		if cursor >= maxVisible {
+			start = cursor - maxVisible + 1
+		}
+		end := minInt(len(m.rewindPicker.Checkpoints), start+maxVisible)
+
+		for i := start; i < end; i++ {
+			cp := m.rewindPicker.Checkpoints[i]
 			prefix := "  "
 			lineStyle := lipStyle(ui.RoleText)
-			if i == m.rewindCursor {
+			if i == cursor {
 				prefix = "› "
 				lineStyle = lipStyle(ui.RolePrimary).Bold(true)
 			}
@@ -506,6 +530,9 @@ func (m *model) renderRewindPicker(width, height int) string {
 				info += " [" + cp.DiffStat + "]"
 			}
 			sb.WriteString(lineStyle.Render(prefix+truncateRunes(info, innerW)) + "\n")
+		}
+		if len(m.rewindPicker.Checkpoints) > maxVisible {
+			sb.WriteString(lipStyle(ui.RoleTextMuted).Render(fmt.Sprintf("  showing %d-%d of %d", start+1, end, len(m.rewindPicker.Checkpoints))) + "\n")
 		}
 	}
 
@@ -599,35 +626,295 @@ func (m *model) handleHelpKey(key string) (tea.Model, tea.Cmd) {
 	switch key {
 	case "esc", "q", "enter", "f1":
 		m.showHelp = false
+		m.helpScroll = 0
+	case "up", "k":
+		if m.helpScroll > 0 {
+			m.helpScroll--
+		}
+	case "down", "j":
+		m.helpScroll++
+	case "pgup":
+		m.helpScroll = maxInt(0, m.helpScroll-8)
+	case "pgdown":
+		m.helpScroll += 8
 	}
 	return m, nil
 }
 
-func (m *model) renderHelp(width int) string {
-	help := slash.HelpText() + `
-
-Studio shortcuts:
-  Ctrl+M / Alt+M / F2                   - Open local model & engine switcher
+func (m *model) renderHelp(width, height int) string {
+	help := `Studio shortcuts:
+  Alt+M / F2 / /model                   - Open local model & engine switcher
   Ctrl+S / /sessions                    - Open session switcher & create sessions
+  Shift+Tab                             - Cycle mode: default -> plan -> accept-edits
+  Alt+E                                 - Approve & execute active plan
+  Ctrl+V / /paste                       - Attach image from system clipboard
+  @                                     - Fuzzy workspace file & directory picker
   /                                     - Open live slash command autocomplete
   Esc (while streaming)                 - Cancel in-flight generation cleanly
   Alt+1 / Alt+2 / Alt+3                 - Fill welcome starter prompt
   Ctrl+T                                - Expand/collapse <think> reasoning blocks
   Ctrl+O / Tab                          - Expand/collapse tool cards & reasoning
+  Ctrl+B                                - Toggle background task drawer
+  Ctrl+W / Ctrl+K                       - Delete previous word / kill to end of line
   F1                                    - Show/hide this help
   PgUp/PgDn, Ctrl+U/Ctrl+D, Mouse Wheel - Scroll message viewport
   Alt+Enter / Ctrl+J                    - Insert newline in composer
-  Up / Down                             - Recall previous prompts
-  Ctrl+C                                - Quit`
+  Up / Down                             - Navigate multi-line composer or recall prompts
+  Ctrl+C                                - Quit
+
+` + slash.HelpText()
 
 	boxW := minInt(maxInt(52, width-4), 96)
+	innerW := maxInt(36, boxW-6)
+	lines := strings.Split(help, "\n")
+	maxVisible := len(lines)
+	if height > 0 {
+		maxVisible = maxInt(6, height-9)
+	}
+	maxOff := maxInt(0, len(lines)-maxVisible)
+	off := clampInt(m.helpScroll, 0, maxOff)
+	end := minInt(len(lines), off+maxVisible)
+
+	var sb strings.Builder
+	sb.WriteString(lipStyle(ui.RolePrimary).Bold(true).Render("◆ HELP & SHORTCUTS") + "\n")
+	sb.WriteString(lipStyle(ui.RoleSeparator).Render(strings.Repeat("─", innerW)) + "\n")
+	for i := off; i < end; i++ {
+		sb.WriteString(truncateRunes(lines[i], innerW) + "\n")
+	}
+	if len(lines) > maxVisible {
+		sb.WriteString(lipStyle(ui.RoleSeparator).Render(strings.Repeat("─", innerW)) + "\n")
+		sb.WriteString(lipStyle(ui.RoleTextMuted).Render(fmt.Sprintf("lines %d-%d of %d · ↑/↓ scroll · Esc/F1 close", off+1, end, len(lines))))
+	}
+
 	return lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
 		BorderForeground(ui.RoleColor(ui.RolePrimary)).
 		Padding(1, 2).
 		Width(boxW).
 		Foreground(ui.RoleColor(ui.RoleTextMuted)).
-		Render(help)
+		Render(strings.TrimRight(sb.String(), "\n"))
+}
+
+func (m *model) handleAskUserKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if m.pendingAskUser == nil {
+		return m, nil
+	}
+	req := m.pendingAskUser
+	key := msg.String()
+	reply := func(ans string) {
+		if req.replyCh != nil {
+			select {
+			case req.replyCh <- ans:
+			default:
+			}
+		}
+		m.pendingAskUser = nil
+		m.askUserInput = ""
+		m.askUserCursor = 0
+	}
+
+	switch key {
+	case "esc":
+		reply(req.defaultVal)
+		return m, nil
+	case "up", "k":
+		if len(req.options) > 0 && m.askUserCursor > 0 {
+			m.askUserCursor--
+		}
+		return m, nil
+	case "down", "j":
+		if len(req.options) > 0 && m.askUserCursor < len(req.options) {
+			m.askUserCursor++
+		}
+		return m, nil
+	case "enter":
+		if len(req.options) > 0 && m.askUserCursor < len(req.options) {
+			reply(req.options[m.askUserCursor])
+			return m, nil
+		}
+		ans := strings.TrimSpace(m.askUserInput)
+		if ans == "" {
+			ans = req.defaultVal
+		}
+		reply(ans)
+		return m, nil
+	case "backspace":
+		r := []rune(m.askUserInput)
+		if len(r) > 0 {
+			m.askUserInput = string(r[:len(r)-1])
+		}
+		return m, nil
+	default:
+		if len(msg.Runes) > 0 {
+			if len(req.options) > 0 {
+				m.askUserCursor = len(req.options) // switch to custom input row
+			}
+			m.askUserInput += string(msg.Runes)
+		}
+		return m, nil
+	}
+}
+
+func (m *model) renderAskUserModal(width int) string {
+	req := m.pendingAskUser
+	if req == nil {
+		return ""
+	}
+	boxW := minInt(maxInt(48, width-4), 92)
+	innerW := maxInt(30, boxW-6)
+	var sb strings.Builder
+	sb.WriteString(lipStyle(ui.RolePrimary).Bold(true).Render("◆ INPUT REQUESTED") + "\n")
+	sb.WriteString(lipStyle(ui.RoleSeparator).Render(strings.Repeat("─", innerW)) + "\n")
+	sb.WriteString(lipStyle(ui.RoleText).Bold(true).Render(wrapText(req.question, innerW)) + "\n\n")
+
+	for i, opt := range req.options {
+		prefix := "  "
+		st := lipStyle(ui.RoleText)
+		if i == m.askUserCursor {
+			prefix = lipStyle(ui.RolePrimary).Bold(true).Render("› ")
+			st = lipStyle(ui.RolePrimary).Bold(true)
+		}
+		sb.WriteString(prefix + st.Render(truncateRunes(opt, innerW-3)) + "\n")
+	}
+
+	customPrefix := "  "
+	if len(req.options) == 0 || m.askUserCursor >= len(req.options) {
+		customPrefix = lipStyle(ui.RolePrimary).Bold(true).Render("› ")
+	}
+	customVal := m.askUserInput
+	if customVal == "" {
+		customVal = "type custom answer..."
+	}
+	sb.WriteString(customPrefix + lipStyle(ui.RoleTextMuted).Render("Custom: ") + lipStyle(ui.RoleText).Render(truncateRunes(customVal, innerW-12)) + "\n")
+	sb.WriteString(lipStyle(ui.RoleSeparator).Render(strings.Repeat("─", innerW)) + "\n")
+	sb.WriteString(lipStyle(ui.RoleTextMuted).Render("[↑/↓] select  [Enter] submit  [Esc] default/cancel"))
+
+	return lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(ui.RoleColor(ui.RolePrimary)).
+		Padding(1, 2).
+		Width(boxW).
+		Render(sb.String())
+}
+
+func (m *model) handleBtwKey(key string) (tea.Model, tea.Cmd) {
+	switch key {
+	case "esc", "enter", "q":
+		m.btwModal = nil
+	}
+	return m, nil
+}
+
+func (m *model) renderBtwModal(width, height int) string {
+	if m.btwModal == nil {
+		return ""
+	}
+	boxW := minInt(maxInt(48, width-4), 92)
+	innerW := maxInt(30, boxW-6)
+	var sb strings.Builder
+	sb.WriteString(lipStyle(ui.RolePrimary).Bold(true).Render("◆ /btw EPHEMERAL ANSWER") + "\n")
+	sb.WriteString(lipStyle(ui.RoleTextMuted).Render("Q: "+truncateRunes(m.btwModal.question, innerW-3)) + "\n")
+	sb.WriteString(lipStyle(ui.RoleSeparator).Render(strings.Repeat("─", innerW)) + "\n")
+	ansLines := strings.Split(wrapText(m.btwModal.answer, innerW), "\n")
+	maxLines := maxInt(6, height-11)
+	if len(ansLines) > maxLines {
+		ansLines = append(ansLines[:maxLines-1], "...")
+	}
+	sb.WriteString(lipStyle(ui.RoleText).Render(strings.Join(ansLines, "\n")) + "\n")
+	sb.WriteString(lipStyle(ui.RoleSeparator).Render(strings.Repeat("─", innerW)) + "\n")
+	sb.WriteString(lipStyle(ui.RoleTextMuted).Render("[Esc / Enter] dismiss (history unchanged)"))
+
+	return lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(ui.RoleColor(ui.RolePrimary)).
+		Padding(1, 2).
+		Width(boxW).
+		Render(sb.String())
+}
+
+func (m *model) handleTaskDrawerKey(key string) (tea.Model, tea.Cmd) {
+	list := tasks.GetManager().List()
+	switch key {
+	case "esc", "q", "ctrl+b":
+		m.showTaskDrawer = false
+	case "up":
+		if m.taskCursor > 0 {
+			m.taskCursor--
+		}
+	case "down":
+		if m.taskCursor < len(list)-1 {
+			m.taskCursor++
+		}
+	case "k", "x":
+		if len(list) > 0 {
+			idx := clampInt(m.taskCursor, 0, len(list)-1)
+			_ = tasks.GetManager().Kill(list[idx].ID)
+			m.statusNotice = fmt.Sprintf("Killed task %s", list[idx].ID)
+		}
+	}
+	return m, nil
+}
+
+func (m *model) renderTaskDrawer(width, height int) string {
+	list := tasks.GetManager().List()
+	sort.SliceStable(list, func(i, j int) bool {
+		return list[i].CreatedAt.After(list[j].CreatedAt)
+	})
+	boxW := minInt(maxInt(52, width-4), 100)
+	innerW := maxInt(36, boxW-6)
+
+	var sb strings.Builder
+	sb.WriteString(lipStyle(ui.RolePrimary).Bold(true).Render(fmt.Sprintf("◆ BACKGROUND TASKS (%d)", len(list))) + "\n")
+	sb.WriteString(lipStyle(ui.RoleSeparator).Render(strings.Repeat("─", innerW)) + "\n")
+
+	if len(list) == 0 {
+		sb.WriteString(lipStyle(ui.RoleTextMuted).Render("No background tasks recorded in this session.") + "\n")
+	} else {
+		maxVisible := maxInt(3, minInt(6, (height-12)/2))
+		cursor := clampInt(m.taskCursor, 0, len(list)-1)
+		start := 0
+		if cursor >= maxVisible {
+			start = cursor - maxVisible + 1
+		}
+		end := minInt(len(list), start+maxVisible)
+
+		for i := start; i < end; i++ {
+			t := &list[i]
+			prefix := "  "
+			st := lipStyle(ui.RoleText)
+			if i == cursor {
+				prefix = lipStyle(ui.RolePrimary).Bold(true).Render("› ")
+				st = lipStyle(ui.RolePrimary).Bold(true)
+			}
+			line := fmt.Sprintf("[%s] %s — %s", t.Status, t.ID, t.CommandLine)
+			sb.WriteString(prefix + st.Render(truncateRunes(line, innerW-2)) + "\n")
+		}
+
+		sel := &list[cursor]
+		if sel.LogPath != "" {
+			sb.WriteString(lipStyle(ui.RoleSeparator).Render(strings.Repeat("─", innerW)) + "\n")
+			sb.WriteString(lipStyle(ui.RoleTextMuted).Render("Log tail: "+truncateRunes(sel.LogPath, innerW-10)) + "\n")
+			if data, err := os.ReadFile(sel.LogPath); err == nil {
+				logLines := strings.Split(strings.TrimRight(string(data), "\r\n"), "\n")
+				if len(logLines) > 6 {
+					logLines = logLines[len(logLines)-6:]
+				}
+				for _, ll := range logLines {
+					sb.WriteString("  " + lipStyle(ui.RoleTextMuted).Render(truncateRunes(ll, innerW-2)) + "\n")
+				}
+			}
+		}
+	}
+
+	sb.WriteString(lipStyle(ui.RoleSeparator).Render(strings.Repeat("─", innerW)) + "\n")
+	sb.WriteString(lipStyle(ui.RoleTextMuted).Render("[↑/↓] select  [k] kill task  [Ctrl+B / Esc] close"))
+
+	return lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(ui.RoleColor(ui.RolePrimary)).
+		Padding(1, 2).
+		Width(boxW).
+		Render(sb.String())
 }
 
 func (m *model) renderSwarmPane(width, height int) string {

@@ -7,7 +7,7 @@ import (
 	"os"
 	"sync"
 
-	"github.com/CmfH009/microgravity/internal/engine"
+	"github.com/CmfH009/microgravity/internal/router"
 	"github.com/CmfH009/microgravity/internal/swarm"
 	"github.com/spf13/cobra"
 )
@@ -38,17 +38,25 @@ var swarmCmd = &cobra.Command{
 			go func(id, prompt string) {
 				defer wg.Done()
 				sm.ExecuteWorker(ctx, id, func(ctx context.Context) (string, error) {
-					sess, err := engine.NewSession(engine.SessionConfig{
-						SessionName: id,
-						Cwd:         cwd,
+					sess, cleanup, err := BuildEngineSession(ctx, SessionOptions{
+						RoutePolicy: router.RoutePolicy{
+							RoutingMode:  router.ModeLocalOnly,
+						},
+						SessionName:  id,
+						Cwd:          cwd,
+						AutoApprove:  true,
+						DisableSlash: true,
 					})
-					if err == nil {
-						defer sess.Close()
-						if res, rErr := sess.RunPrompt(ctx, prompt, nil, io.Discard); rErr == nil && res != "" {
-							return res, nil
-						}
+					if err != nil {
+						return "", err
 					}
-					return fmt.Sprintf("Worker [%s] completed task: %s", id, prompt), nil
+					defer cleanup()
+
+					res, rErr := sess.RunPrompt(ctx, prompt, nil, io.Discard)
+					if rErr != nil {
+						return "", rErr
+					}
+					return res, nil
 				})
 			}(workerID, taskPrompt)
 		}

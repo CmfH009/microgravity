@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"fmt"
+	"hash/fnv"
 	"path/filepath"
 	"strings"
 
@@ -9,6 +10,7 @@ import (
 	"github.com/CmfH009/microgravity/internal/engine"
 	"github.com/CmfH009/microgravity/internal/pruner"
 	"github.com/CmfH009/microgravity/internal/router"
+	"github.com/CmfH009/microgravity/internal/tasks"
 	"github.com/CmfH009/microgravity/internal/ui"
 )
 
@@ -25,6 +27,21 @@ func (m *model) View() string {
 	slashPopup := ""
 	if m.slashMenuActive() {
 		slashPopup = m.renderSlashPopup(totalW)
+	}
+	atPopup := ""
+	if slashPopup == "" && m.atMenuActive() {
+		atPopup = m.renderAtPopup(totalW)
+	}
+	argHint := ""
+	if slashPopup == "" && atPopup == "" {
+		if h := m.slashArgHint(); h != "" {
+			argHint = " " + lipStyle(ui.RoleTextMuted).Render("◆ "+truncateRunes(h, maxInt(20, totalW-4)))
+		}
+	}
+	planBanner := ""
+	if m.planPendingExec && m.status == engine.StateIdle {
+		planBanner = " " + lipStyle(ui.RoleHighlight).Bold(true).Render("[Approve & Execute]") + " " +
+			lipStyle(ui.RoleTextMuted).Render("Press Alt+E to approve plan and execute, or Shift+Tab to change mode")
 	}
 	inputView := m.renderInput(totalW)
 	footerView := m.renderKeybindFooter(totalW)
@@ -50,17 +67,23 @@ func (m *model) View() string {
 	switch {
 	case m.pendingApproval != nil:
 		req := m.pendingApproval
-		body = ui.RenderDiffApprovalModal(req.toolName, req.filePath, req.oldContent, req.newContent, totalW)
-	case m.showModelPicker:
+		body = ui.RenderDiffApprovalModalWindow(req.toolName, req.filePath, req.oldContent, req.newContent, totalW, vpH, m.approvalModal.Scroll)
+	case m.pendingAskUser != nil:
+		body = m.renderAskUserModal(totalW)
+	case m.btwModal != nil:
+		body = m.renderBtwModal(totalW, vpH)
+	case m.showTaskDrawer:
+		body = m.renderTaskDrawer(totalW, vpH)
+	case m.modelPicker.Open:
 		body = m.renderModelPicker(totalW, vpH)
-	case m.showSessionPicker:
+	case m.sessionPicker.Open:
 		body = m.renderSessionPicker(totalW, vpH)
-	case m.showRewindPicker:
+	case m.rewindPicker.Open:
 		body = m.renderRewindPicker(totalW, vpH)
 	case m.showThemePicker:
 		body = m.renderThemePicker(totalW, vpH)
 	case m.showHelp:
-		body = m.renderHelp(totalW)
+		body = m.renderHelp(totalW, totalH)
 	case m.showSwarm:
 		if splitHorizontal {
 			chatPane := lipgloss.NewStyle().Width(chatW).Height(vpH).Render(vpContent)
@@ -80,8 +103,17 @@ func (m *model) View() string {
 	sb.WriteString(header + "\n")
 	sb.WriteString(body + "\n")
 	sb.WriteString(statusBar + "\n")
+	if planBanner != "" {
+		sb.WriteString(planBanner + "\n")
+	}
 	if slashPopup != "" {
 		sb.WriteString(slashPopup + "\n")
+	}
+	if atPopup != "" {
+		sb.WriteString(atPopup + "\n")
+	}
+	if argHint != "" {
+		sb.WriteString(argHint + "\n")
 	}
 	sb.WriteString(inputView + "\n")
 	sb.WriteString(footerView)
@@ -163,16 +195,35 @@ func (m *model) viewportHeight() int {
 	return m.viewportHeightFor(m.effectiveWidth(), m.effectiveHeight())
 }
 
+func composerInnerWidth(totalW int) int {
+	boxW := maxInt(32, totalW-2)
+	return maxInt(16, boxW-6)
+}
+
 func (m *model) viewportHeightFor(totalW, totalH int) int {
-	inputLines := strings.Count(m.input, "\n") + 1
+	wrappedLines, _ := wrapComposerLines([]rune(m.input), m.cursor, composerInnerWidth(totalW), lipStyle(ui.RoleText), lipgloss.NewStyle().Reverse(true))
+	inputLines := len(wrappedLines)
+	if inputLines < 1 {
+		inputLines = 1
+	}
 	if inputLines > 6 {
 		inputLines = 6
+	}
+	if len(m.pendingImages) > 0 {
+		inputLines++
 	}
 	composerHeight := inputLines + 2 // top & bottom rounded frame borders
 	statusLines := strings.Count(m.renderStatusBar(totalW, 0, 0), "\n") + 1
 	popupLines := 0
 	if m.slashMenuActive() {
 		popupLines = strings.Count(m.renderSlashPopup(totalW), "\n") + 1
+	} else if m.atMenuActive() {
+		popupLines = strings.Count(m.renderAtPopup(totalW), "\n") + 1
+	} else if m.slashArgHint() != "" {
+		popupLines = 1
+	}
+	if m.planPendingExec && m.status == engine.StateIdle {
+		popupLines++
 	}
 	// Header (2) + status + popup + composer + keybind footer (1)
 	reserved := 2 + statusLines + popupLines + composerHeight + 1
@@ -259,25 +310,33 @@ func (m *model) renderViewport(chatW, vpH int) (string, int, int) {
 }
 
 func (m *model) renderMessages(width int) string {
-	if len(m.messages) == 0 && m.streamingText == "" && m.status == engine.StateIdle {
+	if len(m.messages) == 0 && m.streamingText == "" && m.streamingThought == "" && m.status == engine.StateIdle {
 		return m.renderWelcome(width)
 	}
 
 	var sb strings.Builder
-	for _, r := range m.messages {
-		sb.WriteString(m.renderMessage(r, width))
+	for i, r := range m.messages {
+		sb.WriteString(m.renderMessageAt(i, r, width))
 		sb.WriteString("\n")
 	}
 
 	gutter := lipStyle(ui.RoleBorder).Render("│ ")
 	elapsed, tokPerSec := m.liveStreamStats()
 
-	if m.streamingText != "" {
+	if m.streamingText != "" || m.streamingThought != "" {
 		wrapW := maxInt(20, width-4)
 		meta := fmt.Sprintf("streaming · %.1fs · %.1f tok/s", elapsed.Seconds(), tokPerSec)
 		sb.WriteString(gutter + lipStyle(ui.RolePrimary).Bold(true).Render("◆ Assistant") + "  " + lipStyle(ui.RoleTextMuted).Render(meta) + "\n")
 
 		thinking, answer, inProgress := ui.SplitThinkingBlocks(m.streamingText)
+		if m.streamingThought != "" {
+			if thinking != "" {
+				thinking = m.streamingThought + "\n" + thinking
+			} else {
+				thinking = m.streamingThought
+				inProgress = m.streamingText == ""
+			}
+		}
 		if thinking != "" {
 			sb.WriteString(ui.RenderThinkingBlock(thinking, m.thinkingExpanded, inProgress, wrapW) + "\n")
 		}
@@ -379,7 +438,7 @@ func (m *model) renderWelcome(width int) string {
 		sb.WriteString("  " + num + " " + lipStyle(ui.RolePrimary).Render("›") + " " + lipStyle(ui.RoleText).Render(truncateRunes(s, innerW-6)) + "\n")
 	}
 	sb.WriteString("\n")
-	sb.WriteString(mutedStyle.Render(truncateRunes("Ctrl+M switch model · / commands · F1 shortcuts", innerW)))
+	sb.WriteString(mutedStyle.Render(truncateRunes("Alt+M / F2 / /model switch model · Shift+Tab mode · / commands · @ files · F1 help", innerW)))
 
 	return lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).
@@ -389,7 +448,17 @@ func (m *model) renderWelcome(width int) string {
 		Render(sb.String())
 }
 
+func hashRenderContent(s string) uint64 {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(s))
+	return h.Sum64()
+}
+
 func (m *model) renderMessage(r uiRenderable, width int) string {
+	return m.renderMessageAt(0, r, width)
+}
+
+func (m *model) renderMessageAt(msgIdx int, r uiRenderable, width int) string {
 	wrapW := maxInt(20, width-4)
 	switch r.role {
 	case engine.RoleUser:
@@ -415,6 +484,13 @@ func (m *model) renderMessage(r uiRenderable, width int) string {
 		sb.WriteString(gutter + header + "\n")
 
 		thinking, answer, _ := ui.SplitThinkingBlocks(r.content)
+		if r.thought != "" {
+			if thinking != "" {
+				thinking = r.thought + "\n" + thinking
+			} else {
+				thinking = r.thought
+			}
+		}
 		if thinking != "" {
 			sb.WriteString(ui.RenderThinkingBlock(thinking, m.thinkingExpanded, false, wrapW) + "\n")
 		}
@@ -424,16 +500,31 @@ func (m *model) renderMessage(r uiRenderable, width int) string {
 			bodyText = r.content
 		}
 		if bodyText != "" {
-			rendered := ""
-			if m.renderer != nil {
-				if out, err := m.renderer.Render(bodyText); err == nil {
-					rendered = strings.TrimRight(out, "\n")
-				}
+			key := mdCacheKey{
+				msgIdx:      msgIdx,
+				contentHash: hashRenderContent(bodyText),
+				width:       wrapW,
+				theme:       m.activeTheme,
 			}
-			if rendered == "" {
-				rendered = wrapText(bodyText, wrapW)
-			} else if !strings.Contains(rendered, "\x1b[") {
-				rendered = wrapText(rendered, wrapW)
+			rendered, ok := m.mdCache[key]
+			if !ok {
+				if m.renderer != nil {
+					if out, err := m.renderer.Render(bodyText); err == nil {
+						rendered = strings.TrimRight(out, "\n")
+					}
+				}
+				if rendered == "" {
+					rendered = wrapText(bodyText, wrapW)
+				} else if !strings.Contains(rendered, "\x1b[") {
+					rendered = wrapText(rendered, wrapW)
+				}
+				if m.mdCache == nil {
+					m.mdCache = make(map[mdCacheKey]string)
+				}
+				if len(m.mdCache) > 512 {
+					m.mdCache = make(map[mdCacheKey]string)
+				}
+				m.mdCache[key] = rendered
 			}
 			sb.WriteString(rendered + "\n")
 		}
@@ -444,7 +535,7 @@ func (m *model) renderMessage(r uiRenderable, width int) string {
 		if toolName == "" {
 			toolName = "tool"
 		}
-		return ui.RenderCollapsibleToolCard(toolName, r.args, r.duration, r.success, r.content, m.toolsExpanded) + "\n"
+		return ui.RenderCollapsibleToolCardWidth(toolName, r.args, r.duration, r.success, r.content, m.toolsExpanded, width) + "\n"
 
 	case engine.RoleSystem:
 		name := r.name
@@ -522,6 +613,62 @@ func (m *model) renderSlashPopup(width int) string {
 		Render(sb.String())
 }
 
+func (m *model) renderAtPopup(width int) string {
+	matches := m.atSuggestions()
+	if len(matches) == 0 {
+		return ""
+	}
+
+	boxW := minInt(maxInt(44, width-2), 88)
+	innerW := maxInt(30, boxW-4)
+	maxVisible := 6
+	if m.height >= 28 {
+		maxVisible = 8
+	}
+
+	cursor := clampInt(m.atCursor, 0, len(matches)-1)
+	start := 0
+	if cursor >= maxVisible {
+		start = cursor - maxVisible + 1
+	}
+	end := minInt(len(matches), start+maxVisible)
+
+	var sb strings.Builder
+	title := lipStyle(ui.RolePrimary).Bold(true).Render(fmt.Sprintf("◆ Files (%d)", len(matches)))
+	hint := lipStyle(ui.RoleTextMuted).Render("↑/↓ select · Tab/Enter insert · Esc close")
+	if lipgloss.Width(title)+lipgloss.Width(hint)+2 <= innerW {
+		sb.WriteString(title + "  " + hint + "\n")
+	} else {
+		sb.WriteString(title + "\n")
+	}
+	sb.WriteString(lipStyle(ui.RoleSeparator).Render(strings.Repeat("─", innerW)) + "\n")
+
+	for i := start; i < end; i++ {
+		entry := matches[i]
+		marker := "  "
+		st := lipStyle(ui.RoleText)
+		if i == cursor {
+			marker = lipStyle(ui.RolePrimary).Bold(true).Render("› ")
+			st = lipStyle(ui.RolePrimary).Bold(true)
+		}
+		kind := "file"
+		if entry.IsDir {
+			kind = "dir "
+		}
+		sb.WriteString(marker + lipStyle(ui.RoleTextMuted).Render("["+kind+"] ") + st.Render(truncateRunes(entry.Path, maxInt(12, innerW-10))))
+		if i < end-1 {
+			sb.WriteString("\n")
+		}
+	}
+
+	return lipgloss.NewStyle().
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(ui.RoleColor(ui.RoleBorder)).
+		Padding(0, 1).
+		Width(boxW).
+		Render(sb.String())
+}
+
 func (m *model) renderInput(width int) string {
 	boxW := maxInt(32, width-2)
 	innerW := maxInt(16, boxW-6)
@@ -532,16 +679,25 @@ func (m *model) renderInput(width int) string {
 	textStyle := lipStyle(ui.RoleText)
 	cursorStyle := lipgloss.NewStyle().Reverse(true)
 
+	var chipRow string
+	if len(m.pendingImages) > 0 {
+		var chips []string
+		for i := range m.pendingImages {
+			chips = append(chips, lipStyle(ui.RolePrimary).Bold(true).Render(fmt.Sprintf("[img #%d]", i+1)))
+		}
+		chipRow = lipStyle(ui.RoleTextMuted).Render("Attachments: ") + strings.Join(chips, " ") + "\n"
+	}
+
 	var body string
 	if len(runes) == 0 {
-		placeholder := lipStyle(ui.RoleTextMuted).Render(truncateRunes("Ask anything, or type / for commands...", innerW-2))
-		body = prompt + cursorStyle.Render(" ") + placeholder
+		placeholder := lipStyle(ui.RoleTextMuted).Render(truncateRunes("Ask anything, or type / for commands, @ for files...", innerW-2))
+		body = chipRow + prompt + cursorStyle.Render(" ") + placeholder
 	} else {
-		body = renderWrappedComposer(runes, cur, innerW, prompt, textStyle, cursorStyle)
+		body = chipRow + renderWrappedComposer(runes, cur, innerW, prompt, textStyle, cursorStyle)
 	}
 
 	borderColor := ui.RoleColor(ui.RoleBorder)
-	if m.status == engine.StateIdle && len(runes) > 0 {
+	if m.status == engine.StateIdle && (len(runes) > 0 || len(m.pendingImages) > 0) {
 		borderColor = ui.RoleColor(ui.RolePrimary)
 	}
 
@@ -553,13 +709,14 @@ func (m *model) renderInput(width int) string {
 		Render(body)
 }
 
-func renderWrappedComposer(runes []rune, cur, innerW int, prompt string, textStyle, cursorStyle lipgloss.Style) string {
+func wrapComposerLines(runes []rune, cur, innerW int, textStyle, cursorStyle lipgloss.Style) ([]string, int) {
 	if innerW < 8 {
 		innerW = 8
 	}
 	var lines []string
 	var lineBuf strings.Builder
 	col := 0
+	cursorLine := 0
 
 	flushLine := func() {
 		lines = append(lines, lineBuf.String())
@@ -570,6 +727,7 @@ func renderWrappedComposer(runes []rune, cur, innerW int, prompt string, textSty
 	for i, r := range runes {
 		if r == '\n' {
 			if i == cur {
+				cursorLine = len(lines)
 				lineBuf.WriteString(cursorStyle.Render(" "))
 			}
 			flushLine()
@@ -579,6 +737,7 @@ func renderWrappedComposer(runes []rune, cur, innerW int, prompt string, textSty
 			flushLine()
 		}
 		if i == cur {
+			cursorLine = len(lines)
 			lineBuf.WriteString(cursorStyle.Render(string(r)))
 		} else {
 			lineBuf.WriteString(textStyle.Render(string(r)))
@@ -589,35 +748,65 @@ func renderWrappedComposer(runes []rune, cur, innerW int, prompt string, textSty
 		if col >= innerW {
 			flushLine()
 		}
+		cursorLine = len(lines)
 		lineBuf.WriteString(cursorStyle.Render(" "))
 	}
 	lines = append(lines, lineBuf.String())
+	return lines, cursorLine
+}
+
+func renderWrappedComposer(runes []rune, cur, innerW int, prompt string, textStyle, cursorStyle lipgloss.Style) string {
+	lines, cursorLine := wrapComposerLines(runes, cur, innerW, textStyle, cursorStyle)
+	const maxComposerLines = 6
+	start := 0
+	if len(lines) > maxComposerLines {
+		if cursorLine >= maxComposerLines {
+			start = cursorLine - maxComposerLines + 1
+		}
+		if start+maxComposerLines > len(lines) {
+			start = len(lines) - maxComposerLines
+		}
+	}
+	end := minInt(len(lines), start+maxComposerLines)
 
 	var sb strings.Builder
-	sb.WriteString(prompt + lines[0])
-	for _, l := range lines[1:] {
-		sb.WriteString("\n  " + l)
+	for idx := start; idx < end; idx++ {
+		if idx == start {
+			prefix := prompt
+			if start > 0 {
+				prefix = lipStyle(ui.RoleTextMuted).Render("↑ ")
+			}
+			sb.WriteString(prefix + lines[idx])
+		} else {
+			sb.WriteString("\n  " + lines[idx])
+		}
 	}
 	return sb.String()
 }
 
 func (m *model) renderKeybindFooter(width int) string {
+	bgTasks := tasks.GetManager().List()
+	bgPill := ""
+	if len(bgTasks) > 0 {
+		bgPill = "  " + lipStyle(ui.RoleHighlight).Bold(true).Render(fmt.Sprintf("[%d bg tasks · Ctrl+B]", len(bgTasks)))
+	}
+
 	var hints string
 	if m.status != engine.StateIdle {
 		hints = "Esc cancel · Ctrl+O tools · Ctrl+T thinking · PgUp/PgDn scroll"
 		if width < 76 {
 			hints = truncateRunes("Esc cancel · Ctrl+O tools · Ctrl+T thinking", maxInt(20, width-2))
 		}
-		return " " + lipStyle(ui.RoleTextMuted).Render(hints)
+		return " " + lipStyle(ui.RoleTextMuted).Render(hints) + bgPill
 	}
-	hints = "Enter send · Alt+Enter newline · Ctrl+M models · Ctrl+O tools · Ctrl+T thinking · / commands"
-	if width < 96 {
-		hints = "Enter send · Alt+Enter newline · Ctrl+M models · Ctrl+O tools · / commands"
+	hints = "Enter send · Alt+Enter newline · Alt+M/F2 models · Shift+Tab mode · Ctrl+O tools · Ctrl+V img · / cmd · @ file"
+	if width < 115 {
+		hints = "Enter send · Alt+Enter newline · Alt+M models · Ctrl+O tools · Shift+Tab mode · / cmd · @ file"
 	}
 	if width < 76 {
-		hints = truncateRunes("Enter send · Ctrl+M models · Ctrl+O tools · / commands", maxInt(20, width-2))
+		hints = truncateRunes("Enter send · Alt+M models · / cmd · @ file", maxInt(20, width-2))
 	}
-	return " " + lipStyle(ui.RoleTextMuted).Render(hints)
+	return " " + lipStyle(ui.RoleTextMuted).Render(hints) + bgPill
 }
 
 func (m *model) contextUsage() (usedTokens, maxTokens, pct int) {
@@ -738,9 +927,16 @@ func (m *model) renderStatusBar(width, scrollEnd, totalLines int) string {
 		themeBadge,
 		gitBadge,
 	}
+	if m.sessionMode != "" && m.sessionMode != "default" {
+		modeRole := ui.RoleHighlight
+		if m.sessionMode == "accept-edits" {
+			modeRole = ui.RoleSuccess
+		}
+		leftParts = append(leftParts, lipStyle(modeRole).Bold(true).Render("["+strings.ToUpper(m.sessionMode)+"]"))
+	}
 	rightParts := []string{
 		"State:" + stateStyle.Render(stateText),
-		fmt.Sprintf("Turns:%d", len(m.messages)),
+		fmt.Sprintf("Turns:%d", m.turnCount()),
 		"Tools:" + lipStyle(ui.RoleTextMuted).Render(toolsMode),
 		scrollBadge,
 	}
@@ -749,8 +945,12 @@ func (m *model) renderStatusBar(width, scrollEnd, totalLines int) string {
 	leftRow := strings.Join(leftParts, sep)
 	rightRow := strings.Join(rightParts, sep)
 	singleLine := leftRow + sep + rightRow
+	out := singleLine
 	if width > 0 && (width < 115 || lipgloss.Width(singleLine) > width) {
-		return leftRow + "\n" + rightRow
+		out = leftRow + "\n" + rightRow
 	}
-	return singleLine
+	if m.statusNotice != "" && len(m.messages) > 0 {
+		out += "\n" + " " + lipStyle(ui.RoleSuccess).Render("● "+truncateRunes(m.statusNotice, maxInt(20, width-4)))
+	}
+	return out
 }

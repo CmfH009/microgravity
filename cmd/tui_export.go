@@ -173,7 +173,10 @@ func copyToSystemClipboard(text string) error {
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "windows":
-		cmd = exec.Command("clip")
+		// Use PowerShell with explicit UTF-8 InputEncoding so Unicode/box-drawing
+		// characters are never corrupted by legacy ANSI clip.exe codepages.
+		psScript := "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; $v = [Console]::In.ReadToEnd(); Set-Clipboard -Value $v"
+		cmd = exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", psScript)
 	case "darwin":
 		cmd = exec.Command("pbcopy")
 	default:
@@ -184,7 +187,7 @@ func copyToSystemClipboard(text string) error {
 		} else if _, err := exec.LookPath("xsel"); err == nil {
 			cmd = exec.Command("xsel", "--clipboard", "--input")
 		} else {
-			return fmt.Errorf("no clipboard utility found (clip, pbcopy, wl-copy, xclip, or xsel)")
+			return fmt.Errorf("no clipboard utility found (powershell, pbcopy, wl-copy, xclip, or xsel)")
 		}
 	}
 	cmd.Stdin = strings.NewReader(text)

@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
+	"github.com/CmfH009/microgravity/internal/cache"
 	"github.com/CmfH009/microgravity/internal/mcp"
 )
 
@@ -74,5 +76,61 @@ func TestRegistry(t *testing.T) {
 	_, err = registry.Execute(context.Background(), "unknown_tool", map[string]interface{}{})
 	if err == nil {
 		t.Errorf("expected error executing unknown tool, got nil")
+	}
+}
+
+func TestRegistryCacheAllowlistAndWriteInvalidation(t *testing.T) {
+	reg := NewRegistry()
+	reg.SetCache(cache.NewTTLCache(time.Minute))
+	ctx := context.Background()
+
+	readCalls := 0
+	fileContent := "v1"
+	_ = reg.Register(mcp.Tool{Name: "view_file"}, func(ctx context.Context, args map[string]interface{}) (string, error) {
+		readCalls++
+		return fileContent, nil
+	})
+
+	_ = reg.Register(mcp.Tool{Name: "write_file"}, func(ctx context.Context, args map[string]interface{}) (string, error) {
+		fileContent = "v2"
+		return "ok", nil
+	})
+
+	customCalls := 0
+	_ = reg.Register(mcp.Tool{Name: "custom_mutator"}, func(ctx context.Context, args map[string]interface{}) (string, error) {
+		customCalls++
+		return fmt.Sprintf("call-%d", customCalls), nil
+	})
+
+	// 1. Allowlisted read tool should cache.
+	r1, err := reg.Execute(ctx, "view_file", map[string]interface{}{"AbsolutePath": "a.txt"})
+	if err != nil || r1 != "v1" {
+		t.Fatalf("unexpected view_file result: %q, %v", r1, err)
+	}
+	r2, err := reg.Execute(ctx, "view_file", map[string]interface{}{"AbsolutePath": "a.txt"})
+	if err != nil || r2 != "v1" {
+		t.Fatalf("unexpected cached view_file result: %q, %v", r2, err)
+	}
+	if readCalls != 1 {
+		t.Errorf("expected 1 read call due to cache, got %d", readCalls)
+	}
+
+	// 2. Write tool must invalidate file-read cache.
+	if _, err := reg.Execute(ctx, "write_file", map[string]interface{}{"path": "a.txt", "content": "v2"}); err != nil {
+		t.Fatalf("write_file failed: %v", err)
+	}
+	r3, err := reg.Execute(ctx, "view_file", map[string]interface{}{"AbsolutePath": "a.txt"})
+	if err != nil || r3 != "v2" {
+		t.Fatalf("expected invalidated view_file to return v2, got %q, %v", r3, err)
+	}
+	if readCalls != 2 {
+		t.Errorf("expected 2 read calls after invalidation, got %d", readCalls)
+	}
+
+	// 3. Non-allowlisted tool must NOT be cached.
+	c1, _ := reg.Execute(ctx, "custom_mutator", nil)
+	c2, _ := reg.Execute(ctx, "custom_mutator", nil)
+	if c1 == c2 || customCalls != 2 {
+		t.Errorf("expected non-allowlisted tool not to be cached: c1=%q c2=%q calls=%d", c1, c2, customCalls)
 	}
 }

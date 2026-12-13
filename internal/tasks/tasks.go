@@ -1,7 +1,7 @@
 package tasks
 
 import (
-	"bufio"
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -9,7 +9,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -59,6 +58,46 @@ type Manager struct {
 	brainDir   string
 	eventBus   *events.EventBus
 	notifyChan chan<- string
+}
+
+const maxTaskOutputBytes = 1024 * 1024 // 1MB bounded in-memory output buffer
+
+type syncBoundedWriter struct {
+	mu        sync.Mutex
+	buf       bytes.Buffer
+	limit     int
+	truncated bool
+}
+
+func newSyncBoundedWriter(limit int) *syncBoundedWriter {
+	return &syncBoundedWriter{limit: limit}
+}
+
+func (w *syncBoundedWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	rem := w.limit - w.buf.Len()
+	if rem > 0 {
+		toWrite := p
+		if len(toWrite) > rem {
+			toWrite = p[:rem]
+			w.truncated = true
+		}
+		w.buf.Write(toWrite)
+	} else {
+		w.truncated = true
+	}
+	// Always report full length consumed so io.Copy drains the pipe and never blocks the child process.
+	return len(p), nil
+}
+
+func (w *syncBoundedWriter) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.truncated {
+		return w.buf.String() + "\n... [output truncated at 1MB limit]\n"
+	}
+	return w.buf.String()
 }
 
 var globalManager *Manager
@@ -164,18 +203,12 @@ func (m *Manager) Launch(ctx context.Context, cmdLine, cwd string, waitMs int, c
 	}
 
 	doneChan := make(chan error, 1)
-	var outputBuf strings.Builder
-	var outMu sync.Mutex
+	outputBuf := newSyncBoundedWriter(maxTaskOutputBytes)
 
 	outputDone := make(chan struct{})
 	go func() {
 		defer close(outputDone)
-		scanner := bufio.NewScanner(pr)
-		for scanner.Scan() {
-			outMu.Lock()
-			outputBuf.WriteString(scanner.Text() + "\n")
-			outMu.Unlock()
-		}
+		_, _ = io.Copy(outputBuf, pr)
 	}()
 
 	go func() {
@@ -205,9 +238,7 @@ func (m *Manager) Launch(ctx context.Context, cmdLine, cwd string, waitMs int, c
 		}
 		task.mu.Unlock()
 
-		outMu.Lock()
 		out := outputBuf.String()
-		outMu.Unlock()
 
 		return &TaskResult{
 			IsBackground: false,
@@ -243,9 +274,7 @@ func (m *Manager) Launch(ctx context.Context, cmdLine, cwd string, waitMs int, c
 			}
 			task.mu.Unlock()
 
-			outMu.Lock()
 			finalOut := outputBuf.String()
-			outMu.Unlock()
 
 			task.mu.RLock()
 			finalStatus := task.Status
@@ -282,13 +311,25 @@ Output:
 	}
 }
 
-func (m *Manager) List() []*TaskInfo {
+func (m *Manager) List() []TaskInfo {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
-	res := make([]*TaskInfo, 0, len(m.tasks))
+	res := make([]TaskInfo, 0, len(m.tasks))
 	for _, t := range m.tasks {
-		res = append(res, t)
+		t.mu.RLock()
+		res = append(res, TaskInfo{
+			ID:           t.ID,
+			Conversation: t.Conversation,
+			CommandLine:  t.CommandLine,
+			Cwd:          t.Cwd,
+			Status:       t.Status,
+			CreatedAt:    t.CreatedAt,
+			CompletedAt:  t.CompletedAt,
+			ExitCode:     t.ExitCode,
+			LogPath:      t.LogPath,
+		})
+		t.mu.RUnlock()
 	}
 	return res
 }
@@ -313,6 +354,13 @@ func (m *Manager) Kill(taskID string) bool {
 	defer t.mu.Unlock()
 
 	if t.Status == StatusRunning {
+		if t.cmd != nil && t.cmd.Process != nil {
+			pid := t.cmd.Process.Pid
+			if runtime.GOOS == "windows" && pid > 0 {
+				_ = exec.Command("taskkill", "/T", "/F", "/PID", fmt.Sprintf("%d", pid)).Run()
+			}
+			_ = t.cmd.Process.Kill()
+		}
 		if t.cancel != nil {
 			t.cancel()
 		}

@@ -23,16 +23,28 @@ func GetHistoryDir() (string, error) {
 	return dir, nil
 }
 
-func GetHistoryPath() (string, error) {
+func sanitizeSessionName(name string) string {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return "default"
+	}
+	return trimmed
+}
+
+func GetHistoryPathFor(name string) (string, error) {
 	dir, err := GetHistoryDir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(dir, "history_"+CurrentSession+".txt"), nil
+	return filepath.Join(dir, "history_"+sanitizeSessionName(name)+".txt"), nil
 }
 
-func LoadHistory() (string, error) {
-	path, err := GetHistoryPath()
+func GetHistoryPath() (string, error) {
+	return GetHistoryPathFor(CurrentSession)
+}
+
+func LoadHistoryFor(name string) (string, error) {
+	path, err := GetHistoryPathFor(name)
 	if err != nil {
 		return "", err
 	}
@@ -46,16 +58,24 @@ func LoadHistory() (string, error) {
 	return string(data), nil
 }
 
-func SaveHistory(content string) error {
-	path, err := GetHistoryPath()
+func LoadHistory() (string, error) {
+	return LoadHistoryFor(CurrentSession)
+}
+
+func SaveHistoryFor(name, content string) error {
+	path, err := GetHistoryPathFor(name)
 	if err != nil {
 		return err
 	}
 	return os.WriteFile(path, []byte(content), 0600)
 }
 
-func ClearHistory() error {
-	path, err := GetHistoryPath()
+func SaveHistory(content string) error {
+	return SaveHistoryFor(CurrentSession, content)
+}
+
+func ClearHistoryFor(name string) error {
+	path, err := GetHistoryPathFor(name)
 	if err != nil {
 		return err
 	}
@@ -64,6 +84,10 @@ func ClearHistory() error {
 		return err
 	}
 	return nil
+}
+
+func ClearHistory() error {
+	return ClearHistoryFor(CurrentSession)
 }
 
 func ListSessions() ([]string, error) {

@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"github.com/CmfH009/microgravity/internal/router"
 	"context"
 	"fmt"
 	"os"
@@ -42,13 +43,15 @@ var runCmd = &cobra.Command{
 		}()
 
 		opts := SessionOptions{
+			RoutePolicy: router.RoutePolicy{
+				ActiveModel:      modelName,
+				LocalModel:   modelName,
+				CloudModel:   cloudModel,
+				ExplicitProvider: explicitProvider,
+			},
 			SessionName:      "run",
-			ActiveModel:      modelName,
-			LocalModelName:   modelName,
-			CloudModelName:   cloudModel,
 			OllamaBaseURL:    baseURL,
 			MCPServers:       mcpServers,
-			ExplicitProvider: explicitProvider,
 			NotifyChan:       notifyChan,
 		}
 

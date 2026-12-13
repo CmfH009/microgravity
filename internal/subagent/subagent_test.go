@@ -364,3 +364,46 @@ func TestSubagentWaitPanicRecoveryAndBoundedMailbox(t *testing.T) {
 		t.Fatalf("expected FAILED/StateErrored with panic message, got %+v", panicInfo)
 	}
 }
+
+func TestSubagentPreservesInheritAndCleansWorktreeOnError(t *testing.T) {
+	m := NewManager(nil, t.TempDir())
+
+	removed := make(chan string, 1)
+	m.SetWorktreeProvider(
+		func(cwd, name string) (string, error) {
+			return t.TempDir(), nil
+		},
+		func(cwd, name string) error {
+			removed <- name
+			return nil
+		},
+	)
+
+	info, err := m.Spawn(context.Background(), "inherit-err", "worker", ProfileResearcher, "fail", "inherit", WorkspaceBranch, func(ctx context.Context, sub *SubagentInfo) (string, error) {
+		if sub.Model != "inherit" {
+			t.Errorf("expected preserved Model='inherit', got %q", sub.Model)
+		}
+		return "", fmt.Errorf("simulated failure")
+	})
+	if err != nil {
+		t.Fatalf("Spawn failed: %v", err)
+	}
+	if info.Model != "inherit" {
+		t.Errorf("expected info.Model='inherit', got %q", info.Model)
+	}
+
+	waitCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := m.Wait(waitCtx); err != nil {
+		t.Fatalf("Wait failed: %v", err)
+	}
+
+	select {
+	case wtName := <-removed:
+		if wtName != "subagent-inherit-err" {
+			t.Errorf("unexpected removed worktree name: %q", wtName)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("expected worktree remover to be called via defer on runner error")
+	}
+}

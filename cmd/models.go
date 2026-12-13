@@ -74,7 +74,9 @@ var modelsCmd = &cobra.Command{
 	Short: "Scan, search, download, and select local and cloud models",
 	Run: func(cmd *cobra.Command, args []string) {
 		ctx := context.Background()
-		router.EnsureMagnitude(ctx, "")
+		eps := router.DefaultDiscoveryEndpoints("")
+		eps.AutoStart = true
+		router.DiscoverLocalModels(ctx, eps)
 		selected, ok := models.RunTUIWithDeps(ctx, modelsScannerFactory(), hfClientFactory())
 		if ok {
 			ui.PrintStepSuccess(fmt.Sprintf("Active model set to: %s (%s)", selected.ID, selected.Name))
@@ -91,7 +93,9 @@ var modelsListCmd = &cobra.Command{
 		if ctx == nil {
 			ctx = context.Background()
 		}
-		router.EnsureMagnitude(ctx, "")
+		eps := router.DefaultDiscoveryEndpoints("")
+		eps.AutoStart = true
+		router.DiscoverLocalModels(ctx, eps)
 		scanner := modelsScannerFactory()
 		catalog, err := scanner.Scan(ctx)
 		if err != nil {

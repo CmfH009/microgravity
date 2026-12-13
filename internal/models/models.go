@@ -33,8 +33,9 @@ type ModelInfo struct {
 	SizeBytes     int64   `json:"size_bytes,omitempty"`
 	Quantization  string  `json:"quantization,omitempty"`
 	LocalPath     string  `json:"local_path,omitempty"`
-	Downloads     int64   `json:"downloads,omitempty"`
-	Likes         int64   `json:"likes,omitempty"`
+	Downloads     int64                   `json:"downloads,omitempty"`
+	Likes         int64                   `json:"likes,omitempty"`
+	Discovered    *router.DiscoveredModel `json:"discovered,omitempty"`
 }
 
 type Scanner struct {
@@ -632,11 +633,20 @@ func (s *Scanner) Scan(ctx context.Context) ([]ModelInfo, error) {
 	knownIDs := make(map[string]bool, len(knownModels)*2)
 	matchedOllama := make(map[string]bool)
 
+	extraEps := router.DefaultDiscoveryEndpoints("")
+	ollamaURL := extraEps.OllamaURL
 	for i := range knownModels {
 		knownIDs[knownModels[i].ID] = true
 		if knownModels[i].Provider == "ollama" {
 			if ollamaErr == nil && ollama.MatchModelName(installedOllama, knownModels[i].ID) {
 				knownModels[i].Status = "Downloaded (Ready Offline)"
+				knownModels[i].Discovered = &router.DiscoveredModel{
+					ID:       knownModels[i].ID,
+					Name:     knownModels[i].Name,
+					Provider: router.ProviderOllama,
+					Backend:  "ollama",
+					BaseURL:  ollamaURL,
+				}
 				markMatchedOllama(installedOllama, knownModels[i].ID, matchedOllama)
 			} else if totalRAMGB >= knownModels[i].MinRAMGB {
 				knownModels[i].Status = "Available Offline (Can Download)"
@@ -673,12 +683,18 @@ func (s *Scanner) Scan(ctx context.Context) ([]ModelInfo, error) {
 				Status:        "Downloaded (Ready Offline)",
 				MinRAMGB:      0.0,
 				ContextWindow: safeContextWindow(name),
+				Discovered: &router.DiscoveredModel{
+					ID:       name,
+					Name:     name,
+					Provider: router.ProviderOllama,
+					Backend:  "ollama",
+					BaseURL:  ollamaURL,
+				},
 			})
 		}
 	}
 
 	// Dynamically probe Magnitude (:10100), llama.cpp NVMe (:11435), and LM Studio (:1234).
-	extraEps := router.DefaultDiscoveryEndpoints("")
 	extraEps.OllamaURL = ""
 	extraDisc := router.DiscoverLocalModels(ctx, extraEps)
 	for _, dm := range extraDisc.Models {
@@ -686,6 +702,7 @@ func (s *Scanner) Scan(ctx context.Context) ([]ModelInfo, error) {
 			continue
 		}
 		knownIDs[dm.ID] = true
+		dmCopy := dm
 		knownModels = append(knownModels, ModelInfo{
 			ID:            dm.ID,
 			Name:          dm.Name,
@@ -697,6 +714,7 @@ func (s *Scanner) Scan(ctx context.Context) ([]ModelInfo, error) {
 			Status:        "Downloaded (Ready Offline)",
 			MinRAMGB:      0.0,
 			ContextWindow: safeContextWindow(dm.ID),
+			Discovered:    &dmCopy,
 		})
 	}
 

@@ -45,7 +45,7 @@ func (r *Router) Classify(prompt string) Complexity {
 }
 
 // SelectRoute chooses the provider, tier, and concrete model for a prompt under mode.
-// When mode is empty, MG_ROUTING_MODE is consulted before defaulting to ModeHybrid.
+// When mode is empty, MG_ROUTING_MODE is consulted before defaulting to ModeLocalOnly.
 func (r *Router) SelectRoute(prompt string, mode RoutingMode, localFast, localHeavy, cloudModel string) RouteDecision {
 	resolvedMode := resolveModeOrEnv(mode)
 
@@ -133,7 +133,7 @@ func resolveModeOrEnv(mode RoutingMode) RoutingMode {
 		if envMode, ok := RoutingModeFromEnv(); ok {
 			return envMode
 		}
-		return ModeHybrid
+		return ModeLocalOnly
 	}
 	return NormalizeRoutingMode(string(mode))
 }
@@ -204,6 +204,7 @@ func (r *Router) Plan(prompt string, policy RoutePolicy) RoutePlan {
 	}
 
 	explicit := strings.ToLower(strings.TrimSpace(policy.ExplicitProvider))
+	explicitModeSet := strings.TrimSpace(string(policy.RoutingMode)) != ""
 
 	// 1. OpenAI-compatible local backend never calls Cloud APIs.
 	if explicit == ProviderOpenAI || strings.TrimSpace(policy.OpenAIBaseURL) != "" {
@@ -217,8 +218,8 @@ func (r *Router) Plan(prompt string, policy RoutePolicy) RoutePlan {
 		}
 	}
 
-	// 2. Strict local-only mode never touches Cloud APIs.
-	if mode == ModeLocalOnly {
+	// 2. Strict local-only mode never touches Cloud APIs (unless cloud was explicitly requested without local-only lock).
+	if mode == ModeLocalOnly && (explicitModeSet || explicit != ProviderCloud) {
 		return RoutePlan{
 			Decision:    decision,
 			BudgetModel: localTarget,

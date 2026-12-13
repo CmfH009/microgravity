@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/CmfH009/microgravity/internal/budget"
 	"github.com/CmfH009/microgravity/internal/config"
 	"github.com/CmfH009/microgravity/internal/git"
 	"github.com/CmfH009/microgravity/internal/skills"
@@ -542,5 +543,75 @@ func TestHandler_SubagentsScheduleSkillsMemoryLearnAndMeta(t *testing.T) {
 	}
 	if res := h.Execute(context.Background(), "/paste"); res.Action != ActionPaste {
 		t.Fatalf("unexpected /paste: %+v", res)
+	}
+}
+
+func TestHandler_ContextCompactBtwUsageMemory(t *testing.T) {
+	sess := newFakeSession(t.TempDir())
+	cfg := newFakeConfigStore()
+
+	h := NewHandler(sess, Options{
+		Config: cfg,
+		ContextBreakdown: func() ContextBreakdownInfo {
+			return ContextBreakdownInfo{
+				SystemPrompt: 400,
+				Rules:        200,
+				Skills:       150,
+				ToolsAndMCP:  300,
+				Memory:       100,
+				Conversation: 850,
+				Total:        2000,
+				Limit:        16000,
+			}
+		},
+		CompactHistory: func(_ context.Context, focus string) (int, int, error) {
+			if focus != "auth" {
+				t.Fatalf("expected focus 'auth', got %q", focus)
+			}
+			return 4000, 1200, nil
+		},
+		AskEphemeral: func(_ context.Context, prompt string) (string, error) {
+			return "Ephemeral answer for: " + prompt, nil
+		},
+		GetBudgetStatus: func() budget.Status {
+			return budget.Status{
+				Date:             "2026-12-13",
+				PromptTokens:     1200,
+				CompletionTokens: 300,
+				TotalTokens:      1500,
+				CostUSD:          0.0125,
+				UtilizationPct:   5.0,
+				Models:           map[string]int{"gemma4:e2b": 1500},
+				Limits:           budget.Limits{MaxTokens: 30000, MaxCostUSD: 10.0},
+			}
+		},
+		SearchMemory: func(query string) ([]string, error) {
+			return []string{"[0.92] User: discussed " + query}, nil
+		},
+	})
+
+	ctxRes := h.Execute(context.Background(), "/context")
+	if !ctxRes.Handled || ctxRes.Err != nil || !strings.Contains(ctxRes.Output, "System Prompt") || !strings.Contains(ctxRes.Output, "2000 / 16000") {
+		t.Fatalf("unexpected /context result: %+v", ctxRes)
+	}
+
+	cmpRes := h.Execute(context.Background(), "/compact auth")
+	if !cmpRes.Handled || cmpRes.Err != nil || cmpRes.Action != ActionReloadSession || !strings.Contains(cmpRes.Output, "4000 -> 1200") {
+		t.Fatalf("unexpected /compact result: %+v", cmpRes)
+	}
+
+	btwRes := h.Execute(context.Background(), "/btw why is sky blue")
+	if !btwRes.Handled || btwRes.Err != nil || btwRes.Action != ActionShowBtwModal || !strings.Contains(btwRes.Output, "Ephemeral answer for: why is sky blue") {
+		t.Fatalf("unexpected /btw result: %+v", btwRes)
+	}
+
+	usageRes := h.Execute(context.Background(), "/usage")
+	if !usageRes.Handled || !strings.Contains(usageRes.Output, "Daily Budget (2026-12-13)") || !strings.Contains(usageRes.Output, "gemma4:e2b=1500") {
+		t.Fatalf("unexpected /usage result: %+v", usageRes)
+	}
+
+	memRes := h.Execute(context.Background(), "/memory caching")
+	if !memRes.Handled || !strings.Contains(memRes.Output, "discussed caching") {
+		t.Fatalf("unexpected /memory result: %+v", memRes)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"strings"
 	"time"
@@ -50,15 +51,32 @@ var (
 	// Injectable dispatch hooks for rootCmd unit tests.
 	interactiveTUIRunner = func(cmd *cobra.Command, args []string) { tuiCmd.Run(cmd, args) }
 	printModeRunner      = executePrintMode
+	activeAgentDef       *agents.AgentDefinition
 )
 
+func effectiveRoutingMode(cfg *config.Config, localFlag bool, routingModeFlag, modelFlag, baseURLFlag string) string {
+	if strings.TrimSpace(routingModeFlag) != "" || localFlag || strings.TrimSpace(baseURLFlag) != "" {
+		return routingModeFlag
+	}
+	if cfg != nil && strings.TrimSpace(cfg.RoutingMode) != "" {
+		return cfg.RoutingMode
+	}
+	if strings.TrimSpace(modelFlag) != "" && router.IsCloudModel(modelFlag) {
+		return ""
+	}
+	return string(router.ModeLocalOnly)
+}
+
 func shouldSkipCloudAuth(cfg *config.Config, localFlag bool, routingModeFlag, baseURLFlag string) bool {
+	effMode := effectiveRoutingMode(cfg, localFlag, routingModeFlag, rootModel, baseURLFlag)
 	return router.ResolveConfig(router.ConfigInput{
+		RoutePolicy: router.RoutePolicy{
+			RoutingMode:   router.RoutingMode(effMode),
+			OpenAIBaseURL: baseURLFlag,
+		},
 		Config:        cfg,
 		LocalFlag:     localFlag,
-		RoutingMode:   routingModeFlag,
 		ModelFlag:     rootModel,
-		OpenAIBaseURL: baseURLFlag,
 	}).SkipCloudAuth()
 }
 
@@ -73,9 +91,14 @@ Running 'mg' launches the interactive Minimalist Studio TUI by default.
 Use 'mg chat' for the lightweight prompt fallback, or '-p' / positional args for print mode.`,
 	Run: func(cmd *cobra.Command, args []string) {
 		if rootLogFile != "" {
-			if f, err := os.OpenFile(rootLogFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644); err == nil {
-				defer f.Close()
+			f, err := os.OpenFile(rootLogFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "%s\n", ui.PrintError(fmt.Errorf("failed to open --log-file %q: %w", rootLogFile, err)))
+				os.Exit(1)
 			}
+			defer f.Close()
+			log.SetOutput(f)
+			log.SetFlags(log.LstdFlags | log.Lshortfile)
 		}
 
 		// Apply theme early so all subsequent UI rendering uses it
@@ -85,8 +108,10 @@ Use 'mg chat' for the lightweight prompt fallback, or '-p' / positional args for
 			ui.SetTheme(savedTheme)
 		}
 
+		activeAgentDef = nil
 		if rootAgent != "" {
 			if a, err := agents.GetAgentByName(rootAgent); err == nil {
+				activeAgentDef = a
 				ui.PrintStepInfo(fmt.Sprintf("Running with Agent role: %s (%s)", a.Name, a.Role))
 			} else {
 				fmt.Printf("%s\n", ui.PrintError(fmt.Errorf("Unknown agent %q. Run 'mg agent' to list available agents.", rootAgent)))
@@ -94,9 +119,21 @@ Use 'mg chat' for the lightweight prompt fallback, or '-p' / positional args for
 			}
 		}
 
-		if rootConversation != "" {
+		if rootNewProject {
+			projSlug := sanitizeProjectID(rootProject)
+			if projSlug != "" {
+				sessionName = fmt.Sprintf("project-%s-%d", projSlug, time.Now().Unix())
+			} else {
+				sessionName = fmt.Sprintf("project-%d", time.Now().Unix())
+			}
+			history.CurrentSession = sessionName
+			ui.PrintStepSuccess(fmt.Sprintf("Initialized new project session context (%s).", sessionName))
+		} else if rootConversation != "" {
 			sessionName = rootConversation
 			history.CurrentSession = rootConversation
+		} else if rootProject != "" {
+			sessionName = fmt.Sprintf("project-%s", sanitizeProjectID(rootProject))
+			history.CurrentSession = sessionName
 		} else if rootContinue {
 			// Continue latest conversation session
 			sessList, _ := history.ListSessions()
@@ -104,10 +141,6 @@ Use 'mg chat' for the lightweight prompt fallback, or '-p' / positional args for
 				sessionName = sessList[0]
 				history.CurrentSession = sessList[0]
 			}
-		}
-
-		if rootNewProject {
-			ui.PrintStepSuccess("Initialized new project session context.")
 		}
 
 		// Non-interactive print / prompt mode
@@ -159,14 +192,17 @@ func executePrintMode(prompt string) {
 	}
 
 	cfg, _ := config.LoadConfig()
+	effMode := effectiveRoutingMode(cfg, rootLocal, rootRoutingMode, rootModel, rootBaseURL)
 	resolved := router.ResolveConfig(router.ConfigInput{
+		RoutePolicy: router.RoutePolicy{
+			RoutingMode:     router.RoutingMode(effMode),
+			LocalFastModel:  rootLocalFastModel,
+			LocalHeavyModel: rootLocalHeavyModel,
+			OpenAIBaseURL:   rootBaseURL,
+		},
 		Config:          cfg,
 		LocalFlag:       rootLocal,
-		RoutingMode:     rootRoutingMode,
 		ModelFlag:       rootModel,
-		LocalFastModel:  rootLocalFastModel,
-		LocalHeavyModel: rootLocalHeavyModel,
-		OpenAIBaseURL:   rootBaseURL,
 	})
 
 	opts := SessionOptions{
@@ -182,6 +218,34 @@ func executePrintMode(prompt string) {
 		ExplicitBaseURL: strings.TrimSpace(rootBaseURL) != "",
 	}
 	opts.ApplyResolvedConfig(resolved)
+
+	if activeAgentDef != nil {
+		opts.SystemPrompt = activeAgentDef.SystemPrompt
+		if len(activeAgentDef.Tools) > 0 {
+			opts.AllowTools = append(opts.AllowTools, activeAgentDef.Tools...)
+		}
+		if activeAgentDef.ReadOnly {
+			opts.DenyTools = append(opts.DenyTools, writeToolNames...)
+		}
+		if rootModel == "" && activeAgentDef.Model != "" && activeAgentDef.Model != "inherit" &&
+			resolved.RoutingMode != router.ModeLocalOnly {
+			opts.ActiveModel = activeAgentDef.Model
+		}
+	}
+
+	if strings.TrimSpace(rootJSONSchema) != "" {
+		_, rawSchema, err := loadAndValidateJSONSchema(rootJSONSchema)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%s\n", ui.PrintError(fmt.Errorf("invalid --json-schema: %w", err)))
+			return
+		}
+		schemaDirective := "You MUST respond ONLY with valid JSON conforming to this JSON Schema:\n" + rawSchema
+		if opts.SystemPrompt != "" {
+			opts.SystemPrompt = opts.SystemPrompt + "\n\n" + schemaDirective
+		} else {
+			opts.SystemPrompt = schemaDirective
+		}
+	}
 
 	sess, cleanup, err := BuildEngineSession(ctx, opts)
 	if err != nil {
@@ -266,8 +330,135 @@ func dispatchPrintTurn(
 		return nil
 	}
 
+	if strings.TrimSpace(jsonSchema) != "" {
+		schemaObj, _, err := loadAndValidateJSONSchema(jsonSchema)
+		if err != nil {
+			return fmt.Errorf("invalid --json-schema: %w", err)
+		}
+		cleaned, err := validateJSONAgainstSchema(res, schemaObj)
+		if err != nil {
+			return fmt.Errorf("response failed --json-schema validation: %w", err)
+		}
+		res = cleaned
+	}
+
 	emitOutputTo(out, prompt, res, outputFormat, jsonSchema)
 	return nil
+}
+
+func sanitizeProjectID(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	var b strings.Builder
+	for _, r := range p {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	return strings.Trim(b.String(), "-")
+}
+
+func loadAndValidateJSONSchema(schemaOrPath string) (map[string]interface{}, string, error) {
+	raw := strings.TrimSpace(schemaOrPath)
+	if raw == "" {
+		return nil, "", fmt.Errorf("schema is empty")
+	}
+	if !strings.HasPrefix(raw, "{") {
+		if info, err := os.Stat(raw); err == nil && !info.IsDir() {
+			data, readErr := os.ReadFile(raw)
+			if readErr != nil {
+				return nil, "", readErr
+			}
+			raw = strings.TrimSpace(string(data))
+		}
+	}
+	var schema map[string]interface{}
+	if err := json.Unmarshal([]byte(raw), &schema); err != nil {
+		return nil, "", fmt.Errorf("parse JSON schema: %w", err)
+	}
+	return schema, raw, nil
+}
+
+func stripJSONCodeFence(s string) string {
+	trimmed := strings.TrimSpace(s)
+	if strings.HasPrefix(trimmed, "```") {
+		lines := strings.Split(trimmed, "\n")
+		if len(lines) >= 2 {
+			lines = lines[1:]
+			if len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "```" {
+				lines = lines[:len(lines)-1]
+			}
+			return strings.TrimSpace(strings.Join(lines, "\n"))
+		}
+	}
+	return trimmed
+}
+
+func validateJSONAgainstSchema(response string, schema map[string]interface{}) (string, error) {
+	cleaned := stripJSONCodeFence(response)
+	var doc interface{}
+	if err := json.Unmarshal([]byte(cleaned), &doc); err != nil {
+		return "", fmt.Errorf("output is not valid JSON: %w", err)
+	}
+	if wantType, _ := schema["type"].(string); wantType != "" {
+		if !matchesJSONType(doc, wantType) {
+			return "", fmt.Errorf("expected JSON type %q", wantType)
+		}
+	}
+	if obj, ok := doc.(map[string]interface{}); ok {
+		if reqRaw, hasReq := schema["required"].([]interface{}); hasReq {
+			for _, r := range reqRaw {
+				if key, ok := r.(string); ok {
+					if _, exists := obj[key]; !exists {
+						return "", fmt.Errorf("missing required property %q", key)
+					}
+				}
+			}
+		}
+		if props, hasProps := schema["properties"].(map[string]interface{}); hasProps {
+			for k, propRaw := range props {
+				val, exists := obj[k]
+				if !exists {
+					continue
+				}
+				if propMap, ok := propRaw.(map[string]interface{}); ok {
+					if pt, _ := propMap["type"].(string); pt != "" && !matchesJSONType(val, pt) {
+						return "", fmt.Errorf("property %q expected type %q", k, pt)
+					}
+				}
+			}
+		}
+	}
+	return cleaned, nil
+}
+
+func matchesJSONType(val interface{}, wantType string) bool {
+	switch wantType {
+	case "object":
+		_, ok := val.(map[string]interface{})
+		return ok
+	case "array":
+		_, ok := val.([]interface{})
+		return ok
+	case "string":
+		_, ok := val.(string)
+		return ok
+	case "boolean":
+		_, ok := val.(bool)
+		return ok
+	case "number":
+		_, ok := val.(float64)
+		return ok
+	case "integer":
+		f, ok := val.(float64)
+		return ok && f == float64(int64(f))
+	default:
+		return true
+	}
 }
 
 func emitOutput(prompt, response string) {

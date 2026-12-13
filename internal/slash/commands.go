@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -366,15 +367,152 @@ func (h *Handler) handleSession(cmdWord, raw string) Result {
 func (h *Handler) handleUsage() Result {
 	usedTokens, maxTokens, pct, chars, msgCount := h.ContextUsage()
 	activeModel := h.activeModelName(h.snapshot())
-	output := strings.Join([]string{
+	lines := []string{
 		fmt.Sprintf(" • Active Model Tier: %s", activeModel),
-		" • Remaining G1 Credits: Unlimited Developer Tier",
-		fmt.Sprintf(" • Context: ~%d / %d tokens (%d%%) • ~%d characters • Messages: %d", usedTokens, maxTokens, pct, chars, msgCount),
-	}, "\n")
+		fmt.Sprintf(" • Session Context: ~%d / %d tokens (%d%%) • ~%d characters • Messages: %d", usedTokens, maxTokens, pct, chars, msgCount),
+	}
+	if h.Opts.GetBudgetStatus != nil {
+		st := h.Opts.GetBudgetStatus()
+		lines = append(lines, fmt.Sprintf(" • Daily Budget (%s): %d / %d tokens (%.1f%%) · $%.4f / $%.2f",
+			st.Date, st.TotalTokens, st.Limits.MaxTokens, st.UtilizationPct, st.CostUSD, st.Limits.MaxCostUSD))
+		lines = append(lines, fmt.Sprintf("   Prompt: %d · Completion: %d", st.PromptTokens, st.CompletionTokens))
+		if len(st.Models) > 0 {
+			modelNames := make([]string, 0, len(st.Models))
+			for m := range st.Models {
+				modelNames = append(modelNames, m)
+			}
+			sort.Strings(modelNames)
+			var mParts []string
+			for _, m := range modelNames {
+				mParts = append(mParts, fmt.Sprintf("%s=%d", m, st.Models[m]))
+			}
+			lines = append(lines, "   Models: "+strings.Join(mParts, ", "))
+		}
+	}
 	return Result{
 		Handled: true,
 		Title:   "Usage",
-		Output:  output,
+		Output:  strings.Join(lines, "\n"),
+	}
+}
+
+func (h *Handler) handleContext() Result {
+	var info ContextBreakdownInfo
+	if h.Opts.ContextBreakdown != nil {
+		info = h.Opts.ContextBreakdown()
+	} else {
+		used, limit, _, _, _ := h.ContextUsage()
+		info = ContextBreakdownInfo{
+			Conversation: used,
+			Total:        used,
+			Limit:        limit,
+		}
+	}
+	limit := info.Limit
+	if limit <= 0 {
+		limit = 16000
+	}
+	total := info.Total
+	if total <= 0 {
+		total = info.SystemPrompt + info.Rules + info.Skills + info.ToolsAndMCP + info.Memory + info.Conversation
+	}
+
+	type row struct {
+		label  string
+		tokens int
+	}
+	rows := []row{
+		{"System Prompt", info.SystemPrompt},
+		{"Rules", info.Rules},
+		{"Skills", info.Skills},
+		{"Tools & MCP", info.ToolsAndMCP},
+		{"Memory", info.Memory},
+		{"Conversation", info.Conversation},
+	}
+
+	const barW = 20
+	var lines []string
+	for _, r := range rows {
+		pct := float64(r.tokens*100) / float64(limit)
+		filled := (r.tokens * barW) / limit
+		if r.tokens > 0 && filled == 0 {
+			filled = 1
+		}
+		if filled > barW {
+			filled = barW
+		}
+		bar := strings.Repeat("█", filled) + strings.Repeat("░", barW-filled)
+		lines = append(lines, fmt.Sprintf("  %-14s %s %6d tok (%4.1f%%)", r.label, bar, r.tokens, pct))
+	}
+	totalPct := float64(total*100) / float64(limit)
+	lines = append(lines, fmt.Sprintf("  %-14s %s %6d / %d tok (%4.1f%%)", "Total", strings.Repeat("─", barW), total, limit, totalPct))
+
+	return Result{
+		Handled: true,
+		Title:   "Context Breakdown",
+		Output:  strings.Join(lines, "\n"),
+	}
+}
+
+func (h *Handler) handleCompact(ctx context.Context, raw string) Result {
+	if h.Opts.CompactHistory == nil {
+		return Result{
+			Handled: true,
+			Title:   "Compact",
+			Err:     fmt.Errorf("context compaction is not available on this session"),
+		}
+	}
+	before, after, err := h.Opts.CompactHistory(ctx, strings.TrimSpace(raw))
+	if err != nil {
+		return Result{
+			Handled: true,
+			Title:   "Compact",
+			Err:     err,
+		}
+	}
+	saved := before - after
+	pct := 0.0
+	if before > 0 {
+		pct = float64(saved*100) / float64(before)
+	}
+	return Result{
+		Handled: true,
+		Title:   "Compact",
+		Output:  fmt.Sprintf("Compacted history: %d -> %d tokens (saved %d tokens, %.1f%%).", before, after, saved, pct),
+		Action:  ActionReloadSession,
+	}
+}
+
+func (h *Handler) handleBtw(ctx context.Context, raw string) Result {
+	q := strings.TrimSpace(raw)
+	if q == "" {
+		return Result{
+			Handled: true,
+			Title:   "BTW",
+			Output:  "Usage: /btw <ephemeral question>",
+		}
+	}
+	if h.Opts.AskEphemeral == nil {
+		return Result{
+			Handled: true,
+			Title:   "BTW",
+			Err:     fmt.Errorf("ephemeral /btw queries are not available on this session"),
+		}
+	}
+	ans, err := h.Opts.AskEphemeral(ctx, q)
+	if err != nil {
+		return Result{
+			Handled: true,
+			Title:   "BTW",
+			Err:     err,
+		}
+	}
+	return Result{
+		Handled:   true,
+		Title:     "BTW",
+		Output:    ans,
+		Action:    ActionShowBtwModal,
+		ActionArg: q,
 	}
 }
 
@@ -543,15 +681,31 @@ func (h *Handler) handleMemory(raw string) Result {
 			Output:  "Usage: /memory <search terms>",
 		}
 	}
-	savedConvo := h.snapshot().ConversationText
 	var matches []string
+	seen := make(map[string]bool)
+
+	if h.Opts.SearchMemory != nil {
+		if semanticMatches, err := h.Opts.SearchMemory(query); err == nil {
+			for _, m := range semanticMatches {
+				m = strings.TrimSpace(m)
+				if m != "" && !seen[m] {
+					seen[m] = true
+					matches = append(matches, " • "+m)
+				}
+			}
+		}
+	}
+
+	savedConvo := h.snapshot().ConversationText
 	qLower := strings.ToLower(query)
 	for _, line := range strings.Split(savedConvo, "\n") {
-		if strings.TrimSpace(line) == "" {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
 			continue
 		}
-		if strings.Contains(strings.ToLower(line), qLower) {
-			matches = append(matches, " • "+line)
+		if strings.Contains(strings.ToLower(trimmed), qLower) && !seen[trimmed] {
+			seen[trimmed] = true
+			matches = append(matches, " • "+trimmed)
 		}
 	}
 	if len(matches) == 0 {

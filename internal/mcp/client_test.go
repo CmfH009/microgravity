@@ -415,3 +415,89 @@ func TestMCPInspectHonorsCanceledContext(t *testing.T) {
 		t.Fatalf("expected context.Canceled from Inspect, got: %v", err)
 	}
 }
+
+func TestMCP_Protocol2025StreamableHTTPAndPrompts(t *testing.T) {
+	var seenSessionHeader string
+	var seenProtoHeader string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req Request
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if sid := r.Header.Get("Mcp-Session-Id"); sid != "" {
+			seenSessionHeader = sid
+		}
+		if pv := r.Header.Get("Mcp-Protocol-Version"); pv != "" {
+			seenProtoHeader = pv
+		}
+
+		switch req.Method {
+		case "initialize":
+			var params InitializeParams
+			b, _ := json.Marshal(req.Params)
+			_ = json.Unmarshal(b, &params)
+			if params.ProtocolVersion != DefaultProtocolVersion {
+				t.Errorf("expected protocolVersion %q, got %q", DefaultProtocolVersion, params.ProtocolVersion)
+			}
+			w.Header().Set("Mcp-Session-Id", "sess-2025-xyz")
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(Response{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Result:  json.RawMessage(`{"protocolVersion":"2025-03-26","capabilities":{"prompts":{}}}`),
+			})
+		case "prompts/list":
+			w.Header().Set("Content-Type", "text/event-stream")
+			resp := Response{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Result:  json.RawMessage(`{"prompts":[{"name":"sec_review","description":"Security review"}]}`),
+			}
+			b, _ := json.Marshal(resp)
+			_, _ = fmt.Fprintf(w, "event: message\ndata: %s\n\n", b)
+		case "prompts/get":
+			w.Header().Set("Content-Type", "text/event-stream")
+			resp := Response{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Result:  json.RawMessage(`{"description":"Security review","messages":[{"role":"user","content":{"type":"text","text":"Audit this repo"}}]}`),
+			}
+			b, _ := json.Marshal(resp)
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", b)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	c := NewHTTPClient(srv.URL, nil)
+	if err := c.Initialize(); err != nil {
+		t.Fatalf("Initialize failed: %v", err)
+	}
+	if c.SessionID() != "sess-2025-xyz" {
+		t.Fatalf("SessionID = %q, want sess-2025-xyz", c.SessionID())
+	}
+	if c.ProtocolVersion() != DefaultProtocolVersion {
+		t.Fatalf("ProtocolVersion = %q, want %q", c.ProtocolVersion(), DefaultProtocolVersion)
+	}
+
+	prompts, err := c.ListPrompts()
+	if err != nil {
+		t.Fatalf("ListPrompts failed: %v", err)
+	}
+	if len(prompts) != 1 || prompts[0].Name != "sec_review" {
+		t.Fatalf("unexpected prompts: %+v", prompts)
+	}
+	if seenSessionHeader != "sess-2025-xyz" || seenProtoHeader != DefaultProtocolVersion {
+		t.Fatalf("expected Mcp-Session-Id and Mcp-Protocol-Version headers, got session=%q proto=%q", seenSessionHeader, seenProtoHeader)
+	}
+
+	gotPrompt, err := c.GetPrompt("sec_review", map[string]string{"target": "main.go"})
+	if err != nil {
+		t.Fatalf("GetPrompt failed: %v", err)
+	}
+	if len(gotPrompt.Messages) != 1 || gotPrompt.Messages[0].Content.Text != "Audit this repo" {
+		t.Fatalf("unexpected GetPrompt result: %+v", gotPrompt)
+	}
+}

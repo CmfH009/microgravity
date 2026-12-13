@@ -225,8 +225,8 @@ func TestConfigLocalFirstAndThemeRoundTrip(t *testing.T) {
 	t.Setenv("USERPROFILE", home)
 	t.Setenv("HOME", home)
 
-	if got := GetRoutingMode(); got != "hybrid" {
-		t.Fatalf("expected default routing mode 'hybrid', got %q", got)
+	if got := GetRoutingMode(); got != "local-only" {
+		t.Fatalf("expected default routing mode 'local-only', got %q", got)
 	}
 	if got := GetTheme(); got != "dark" {
 		t.Fatalf("expected default theme 'dark', got %q", got)

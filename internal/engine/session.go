@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"strings"
@@ -12,11 +13,13 @@ import (
 	"github.com/CmfH009/microgravity/internal/executor"
 	"github.com/CmfH009/microgravity/internal/git"
 	"github.com/CmfH009/microgravity/internal/history"
+	"github.com/CmfH009/microgravity/internal/hooks"
 	"github.com/CmfH009/microgravity/internal/mcp"
 	"github.com/CmfH009/microgravity/internal/memory"
 	"github.com/CmfH009/microgravity/internal/ollama"
 	"github.com/CmfH009/microgravity/internal/openai"
 	"github.com/CmfH009/microgravity/internal/plan"
+	"github.com/CmfH009/microgravity/internal/pruner"
 	"github.com/CmfH009/microgravity/internal/router"
 	"github.com/CmfH009/microgravity/internal/rules"
 	"github.com/CmfH009/microgravity/internal/scheduler"
@@ -39,38 +42,31 @@ const (
 
 // SessionConfig provides the initial configuration for an agent runtime session.
 type SessionConfig struct {
-	SessionName      string
-	ActiveModel      string
-	LocalModelName   string
-	CloudModelName   string
-	OllamaBaseURL    string
-	Cwd              string
-	Effort           string
-	Mode             string
-	AutoApprove      bool
-	DisableSlash     bool
-	CavemanLevel     string
-	MaxTurns         int
-	Registry         *tools.Registry
-	MCPClients       []*mcp.Client
-	MCPRouter        map[string]*mcp.Client
-	EventBus         *events.EventBus
-	Scheduler        *scheduler.Scheduler
-	NotifyChan       chan string
-	LoadedSkills     []*skills.Skill
-	LoadedRules      *rules.Rules
-	Executor         *executor.Executor
-	ExplicitProvider string
-	RoutingMode      string
-	LocalFastModel   string
-	LocalHeavyModel  string
-	OpenAIBaseURL    string
-	OpenAIAPIKey     string
-	OpenAIModel      string
-	CoreMemory       string
-	MemoryStore      *memory.MemoryStore
-	Router           *router.Router
-	Providers        router.Providers
+	SessionName   string
+	router.RoutePolicy
+	OpenAIAPIKey  string
+	OllamaBaseURL string
+	Cwd           string
+	Effort        string
+	Mode          string
+	AutoApprove   bool
+	DisableSlash  bool
+	CavemanLevel  string
+	MaxTurns      int
+	Registry      *tools.Registry
+	MCPClients    []*mcp.Client
+	MCPRouter     map[string]*mcp.Client
+	EventBus      *events.EventBus
+	Scheduler     *scheduler.Scheduler
+	NotifyChan    chan string
+	LoadedSkills  []*skills.Skill
+	LoadedRules   *rules.Rules
+	Executor      *executor.Executor
+	HooksManager  *hooks.Manager
+	CoreMemory    string
+	MemoryStore   *memory.MemoryStore
+	Router        *router.Router
+	Providers     router.Providers
 }
 
 // AsyncEvent represents an asynchronous alert from subagents, background tasks, or schedulers.
@@ -101,8 +97,10 @@ type Session struct {
 	closeCh       chan struct{}
 	closed        bool
 	subWg         sync.WaitGroup
-	CheckpointMgr *git.CheckpointManager
-	Verifier      *verifier.Verifier
+	CheckpointMgr      *git.CheckpointManager
+	Verifier           *verifier.Verifier
+	pinnedLocalTools   []mcp.Tool
+	pinnedLocalToolSet map[string]bool
 }
 
 // NewSession constructs a fully initialized agent execution session.
@@ -117,29 +115,29 @@ func NewSession(cfg SessionConfig) (*Session, error) {
 		}
 		cfg.Cwd = cwd
 	}
-	if cfg.LocalModelName == "" {
+	if cfg.LocalModel == "" {
 		if cfg.LocalFastModel != "" {
-			cfg.LocalModelName = cfg.LocalFastModel
+			cfg.LocalModel = cfg.LocalFastModel
 		} else {
-			cfg.LocalModelName = "gemma:2b"
+			cfg.LocalModel = "gemma:2b"
 		}
 	}
 	if cfg.RoutingMode == "" {
 		if envMode, ok := router.RoutingModeFromEnv(); ok {
-			cfg.RoutingMode = string(envMode)
+			cfg.RoutingMode = envMode
 		} else {
-			cfg.RoutingMode = string(router.ModeHybrid)
+			cfg.RoutingMode = router.ModeLocalOnly
 		}
 	} else {
-		cfg.RoutingMode = string(router.NormalizeRoutingMode(cfg.RoutingMode))
+		cfg.RoutingMode = router.NormalizeRoutingMode(string(cfg.RoutingMode))
 	}
-	if cfg.CloudModelName == "" {
-		cfg.CloudModelName = "gemini-3.6-flash"
+	if cfg.CloudModel == "" {
+		cfg.CloudModel = "gemini-3.6-flash"
 	}
 	if cfg.ActiveModel == "" {
 		cfg.ActiveModel = config.GetActiveModel()
 		if cfg.ActiveModel == "" {
-			cfg.ActiveModel = cfg.CloudModelName
+			cfg.ActiveModel = cfg.CloudModel
 		}
 	}
 	if cfg.Registry == nil {
@@ -150,6 +148,17 @@ func NewSession(cfg SessionConfig) (*Session, error) {
 	}
 	if cfg.Executor == nil {
 		cfg.Executor = executor.New(cfg.Registry, cfg.MCPRouter)
+	}
+	if cfg.Executor != nil {
+		if cfg.HooksManager != nil {
+			cfg.Executor.SetHooksManager(cfg.HooksManager)
+		}
+		if cfg.Mode == "plan" {
+			cfg.Executor.SetReadOnly(true)
+		}
+		if cfg.AutoApprove {
+			cfg.Executor.SetAutoApprove(true)
+		}
 	}
 	if cfg.OllamaBaseURL == "" {
 		cfg.OllamaBaseURL = "http://localhost:11434"
@@ -392,11 +401,14 @@ func (s *Session) SyncConversation() {
 func (s *Session) LoadSavedHistory() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	saved, err := history.LoadHistory()
-	if err == nil && saved != "" {
+	saved, err := history.LoadHistoryFor(s.Config.SessionName)
+	if err == nil {
 		s.Conversation.Reset()
-		s.Conversation.WriteString(saved)
-		s.Messages = ParseMessagesFromText(saved)
+		s.Messages = nil
+		if saved != "" {
+			s.Conversation.WriteString(saved)
+			s.Messages = ParseMessagesFromText(saved)
+		}
 	}
 	return err
 }
@@ -404,15 +416,175 @@ func (s *Session) LoadSavedHistory() error {
 // SaveHistory persists the current conversation to history.
 func (s *Session) SaveHistory() error {
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return history.SaveHistory(s.Conversation.String())
+	sessionName := s.Config.SessionName
+	convo := s.Conversation.String()
+	s.mu.RUnlock()
+	return history.SaveHistoryFor(sessionName, convo)
 }
 
 // ClearHistory resets the conversation buffer and clears disk history.
 func (s *Session) ClearHistory() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	sessionName := s.Config.SessionName
 	s.Conversation.Reset()
 	s.Messages = nil
-	history.ClearHistory()
+	s.pinnedLocalTools = nil
+	s.pinnedLocalToolSet = nil
+	s.mu.Unlock()
+	_ = history.ClearHistoryFor(sessionName)
+}
+
+// pinLocalTools keeps the local session tool list monotonically growing in stable order
+// so KV-cache prefixes on local backends remain byte-identical across turns.
+func (s *Session) pinLocalTools(userInput string, allTools []mcp.Tool) []mcp.Tool {
+	selected := selectToolsForLocalTurn(userInput, allTools)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pinnedLocalToolSet == nil {
+		s.pinnedLocalToolSet = make(map[string]bool, len(selected))
+	}
+	for _, t := range selected {
+		if !s.pinnedLocalToolSet[t.Name] {
+			s.pinnedLocalToolSet[t.Name] = true
+			s.pinnedLocalTools = append(s.pinnedLocalTools, t)
+		}
+	}
+	out := make([]mcp.Tool, len(s.pinnedLocalTools))
+	copy(out, s.pinnedLocalTools)
+	return out
+}
+
+// CompactHistory summarizes middle conversation turns via the active model while
+// preserving Turn 0 (root user intent) and the most recent turns.
+func (s *Session) CompactHistory(ctx context.Context, focus string) (beforeTokens, afterTokens int, err error) {
+	if s == nil {
+		return 0, 0, fmt.Errorf("session is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	s.mu.RLock()
+	convoStr := s.Conversation.String()
+	msgs := make([]Message, len(s.Messages))
+	for i, m := range s.Messages {
+		msgs[i] = cloneMessage(m)
+	}
+	if len(msgs) == 0 && len(convoStr) > 0 {
+		msgs = ParseMessagesFromText(convoStr)
+	}
+	policy := s.routePolicyLocked()
+	routerInst := s.Router
+	s.mu.RUnlock()
+
+	beforeTokens = pruner.EstimateTokens(convoStr)
+	if len(msgs) <= 3 {
+		return beforeTokens, beforeTokens, nil
+	}
+
+	if routerInst == nil {
+		routerInst = router.NewWithProviders(router.Providers{
+			Ollama: s.OllamaClient,
+			OpenAI: s.OpenAIClient,
+			Cloud:  s.CloudClient,
+		})
+	}
+
+	// Preserve Turn 0 (first user message) and the last 2 messages.
+	turn0Idx := 0
+	for i, m := range msgs {
+		if m.Role == RoleUser {
+			turn0Idx = i
+			break
+		}
+	}
+	recentStart := len(msgs) - 2
+	if recentStart <= turn0Idx+1 {
+		return beforeTokens, beforeTokens, nil
+	}
+
+	middle := msgs[turn0Idx+1 : recentStart]
+	var middleBuf strings.Builder
+	for _, m := range middle {
+		middleBuf.WriteString(fmt.Sprintf("%s: %s\n", m.Role, strings.TrimSpace(m.Content)))
+	}
+
+	focusLine := ""
+	if strings.TrimSpace(focus) != "" {
+		focusLine = fmt.Sprintf("Focus especially on: %s\n", strings.TrimSpace(focus))
+	}
+	compactPrompt := fmt.Sprintf("Summarize the following conversation turns concisely, preserving key decisions, file paths, errors, and state changes.\n%s\nConversation:\n%s", focusLine, middleBuf.String())
+
+	routePlan := routerInst.Plan(compactPrompt, policy)
+	res, genErr := routerInst.Generate(ctx, routePlan, router.GenerateRequest{
+		Prompt: compactPrompt,
+	})
+	if genErr != nil {
+		return beforeTokens, beforeTokens, genErr
+	}
+	summary := strings.TrimSpace(res.Text)
+	if summary == "" {
+		summary = "(compacted earlier turns)"
+	}
+
+	compacted := make([]Message, 0, 1+turn0Idx+1+(len(msgs)-recentStart))
+	compacted = append(compacted, msgs[:turn0Idx+1]...)
+	compacted = append(compacted, NewSystemMessage("Compacted History", summary))
+	compacted = append(compacted, msgs[recentStart:]...)
+
+	s.SetMessages(compacted)
+	_ = s.SaveHistory()
+
+	s.mu.RLock()
+	afterTokens = pruner.EstimateTokens(s.Conversation.String())
+	s.mu.RUnlock()
+	return beforeTokens, afterTokens, nil
+}
+
+// AskEphemeral executes a stateless /btw query against the current conversation
+// without mutating s.Messages or s.Conversation.
+func (s *Session) AskEphemeral(ctx context.Context, prompt string) (string, error) {
+	if s == nil {
+		return "", fmt.Errorf("session is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cleanPrompt := strings.TrimSpace(prompt)
+	if cleanPrompt == "" {
+		return "", fmt.Errorf("prompt is required")
+	}
+
+	s.mu.RLock()
+	convoStr := s.Conversation.String()
+	policy := s.routePolicyLocked()
+	routerInst := s.Router
+	s.mu.RUnlock()
+
+	if routerInst == nil {
+		routerInst = router.NewWithProviders(router.Providers{
+			Ollama: s.OllamaClient,
+			OpenAI: s.OpenAIClient,
+			Cloud:  s.CloudClient,
+		})
+	}
+
+	routePlan := routerInst.Plan(cleanPrompt, policy)
+	isLocal := routePlan.Decision.Provider == router.ProviderOllama || routePlan.Decision.Provider == router.ProviderOpenAI
+	var sysPrompt string
+	if isLocal {
+		sysPrompt = s.BuildLocalSystemPrompt(nil)
+	} else {
+		sysPrompt = s.BuildSystemPrompt()
+	}
+
+	fullPrompt := sysPrompt + "\n---CONVERSATION---\n" + convoStr + "\nUser (ephemeral): " + cleanPrompt + "\nAgent: "
+	res, err := routerInst.Generate(ctx, routePlan, router.GenerateRequest{
+		Prompt: fullPrompt,
+	})
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(res.Text), nil
 }

@@ -13,6 +13,28 @@ func EstimateTokens(text string) int {
 	return (len(text) + 3) / 4
 }
 
+func truncateRunesPrefix(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return string(runes[:maxRunes])
+}
+
+func truncateRunesSuffix(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return string(runes[len(runes)-maxRunes:])
+}
+
 // MaxTokensForModel returns the optimal working pruning context budget for a given model.
 func MaxTokensForModel(model string) int {
 	m := strings.ToLower(strings.TrimSpace(model))
@@ -101,8 +123,8 @@ func PruneContext(convo string, maxTokens int) (string, int) {
 		// In fallback mode, clamp turn0 if it alone exceeds the budget
 		if turn0Tokens := EstimateTokens(turn0); turn0Tokens > maxTokens-markerTokens && maxTokens > markerTokens {
 			charLimit := (maxTokens - markerTokens) * 4
-			if charLimit < len(turn0) && charLimit > 0 {
-				turn0 = turn0[:charLimit]
+			if charLimit > 0 {
+				turn0 = truncateRunesPrefix(turn0, charLimit)
 			}
 		}
 	}
@@ -205,9 +227,7 @@ func PruneContext(convo string, maxTokens int) (string, int) {
 	recentBody := strings.Join(pruneableLines, "\n")
 	if EstimateTokens(recentBody) > targetRecentTokens {
 		charLimit := targetRecentTokens * 4
-		if charLimit < len(recentBody) {
-			recentBody = recentBody[len(recentBody)-charLimit:]
-		}
+		recentBody = truncateRunesSuffix(recentBody, charLimit)
 	}
 
 	// 4. Reassemble: Turn 0 + Directives + Marker + Recent Body
@@ -278,9 +298,12 @@ func PruneMessages(msgs []Message, maxTokens int) ([]Message, int) {
 	// In fallback, clamp turn0 if it alone exceeds the budget
 	if turn0Tokens > maxTokens-markerTokens && maxTokens > markerTokens {
 		charLimit := (maxTokens - markerTokens) * 4
-		if charLimit < len(turn0.Content) && charLimit > 0 {
-			turn0.Content = turn0.Content[:charLimit]
-			turn0Tokens = EstimateTokens(turn0.Content)
+		if charLimit > 0 {
+			truncated := truncateRunesPrefix(turn0.Content, charLimit)
+			if truncated != turn0.Content {
+				turn0.Content = truncated
+				turn0Tokens = EstimateTokens(turn0.Content)
+			}
 		}
 	}
 

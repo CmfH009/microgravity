@@ -260,38 +260,8 @@ func RegisterFSTools(r *Registry, defaultPolicy *policy.Policy) {
 		if target == "" {
 			return "", fmt.Errorf("TargetFile is required")
 		}
-		resolvedTarget, err := defaultPolicy.ResolvePath(target)
-		if err != nil {
-			return "", err
-		}
-		target = resolvedTarget
-
-		if _, err := os.Stat(target); err == nil && !overwrite {
-			return "", fmt.Errorf("file %s already exists, set Overwrite=true to overwrite", target)
-		}
-
 		allowSecrets, _ := args["AllowSecrets"].(bool)
-		if !allowSecrets && !secrets.Allowed() {
-			if findings := secrets.Scan(content); len(findings) > 0 {
-				return "", secrets.BlockError(findings)
-			}
-		}
-
-		// Journal: capture original content before write (supports mg undo)
-		var original string
-		if data, err := os.ReadFile(target); err == nil {
-			original = string(data)
-		}
-		if err := journal.Default().Record("write", target, original, content); err != nil {
-			// Journaling failure should not block the write
-		}
-
-		if err := atomicWriteFile(target, []byte(content), 0644); err != nil {
-			return "", err
-		}
-
-		preview.NotifyFileChanged(target)
-		return fmt.Sprintf("Successfully wrote %d bytes to %s", len(content), target), nil
+		return executeWriteFile(defaultPolicy, target, content, overwrite, allowSecrets)
 	})
 
 	// ── 3. replace_file_content ──
@@ -501,6 +471,11 @@ func RegisterFSTools(r *Registry, defaultPolicy *policy.Policy) {
 		query, _ := args["Query"].(string)
 		caseInsensitive, _ := args["CaseInsensitive"].(bool)
 		isRegex, _ := args["IsRegex"].(bool)
+		matchPerLine := true
+		if mpl, ok := args["MatchPerLine"].(bool); ok {
+			matchPerLine = mpl
+		}
+		includes := extractStringSlice(args, "Includes", "includes")
 
 		if searchPath == "" || query == "" {
 			return "", fmt.Errorf("SearchPath and Query are required")
@@ -551,6 +526,9 @@ func RegisterFSTools(r *Registry, defaultPolicy *policy.Policy) {
 			if _, rerr := defaultPolicy.ResolvePath(path); rerr != nil {
 				return nil
 			}
+			if len(includes) > 0 && !matchesAnyGlob(path, searchPath, info.Name(), includes) {
+				return nil
+			}
 			if info.Size() > 2*1024*1024 {
 				return nil
 			}
@@ -576,6 +554,9 @@ func RegisterFSTools(r *Registry, defaultPolicy *policy.Policy) {
 					})
 					if len(results) >= 50 {
 						return errLimitReached
+					}
+					if !matchPerLine {
+						break
 					}
 				}
 				lineNum++
@@ -622,6 +603,18 @@ func RegisterFSTools(r *Registry, defaultPolicy *policy.Policy) {
 		}
 		searchDir = resolved
 
+		extensions := normalizeExtensions(extractStringSlice(args, "Extensions", "extensions"))
+		excludes := extractStringSlice(args, "Excludes", "excludes")
+		fullPathMatch, _ := args["FullPath"].(bool)
+		maxDepth := 0
+		if md, ok := args["MaxDepth"].(float64); ok && int(md) > 0 {
+			maxDepth = int(md)
+		} else if mdInt, ok := args["MaxDepth"].(int); ok && mdInt > 0 {
+			maxDepth = mdInt
+		}
+		typeFilter, _ := args["Type"].(string)
+		typeFilter = strings.ToLower(strings.TrimSpace(typeFilter))
+
 		var matches []string
 		errWalk := filepath.Walk(searchDir, func(path string, info os.FileInfo, err error) error {
 			if ctx.Err() != nil {
@@ -630,22 +623,90 @@ func RegisterFSTools(r *Registry, defaultPolicy *policy.Policy) {
 			if err != nil || info == nil {
 				return nil
 			}
+
+			rel, relErr := filepath.Rel(searchDir, path)
+			depth := 0
+			if relErr == nil && rel != "." {
+				depth = len(strings.Split(filepath.ToSlash(rel), "/"))
+			}
+
 			if info.IsDir() {
 				if info.Name() == "node_modules" || info.Name() == ".git" || defaultPolicy.CheckPathDenied(path) != nil {
 					return filepath.SkipDir
 				}
+				if len(excludes) > 0 && rel != "." && matchesAnyGlob(path, searchDir, info.Name(), excludes) {
+					return filepath.SkipDir
+				}
+				if maxDepth > 0 && depth > maxDepth {
+					return filepath.SkipDir
+				}
 			} else if info.Mode()&os.ModeSymlink != 0 {
 				return nil
+			} else {
+				if maxDepth > 0 && depth > maxDepth {
+					return nil
+				}
+				if len(excludes) > 0 && matchesAnyGlob(path, searchDir, info.Name(), excludes) {
+					return nil
+				}
 			}
+
 			if _, rerr := defaultPolicy.ResolvePath(path); rerr != nil {
 				return nil
 			}
-			matched, _ := filepath.Match(pattern, info.Name())
-			if matched || strings.Contains(strings.ToLower(info.Name()), strings.ToLower(pattern)) {
+
+			if rel == "." {
+				return nil
+			}
+
+			switch typeFilter {
+			case "file", "f":
+				if info.IsDir() {
+					return nil
+				}
+			case "directory", "dir", "d":
+				if !info.IsDir() {
+					return nil
+				}
+			}
+
+			if len(extensions) > 0 {
+				if info.IsDir() {
+					return nil
+				}
+				ext := strings.ToLower(filepath.Ext(info.Name()))
+				extMatched := false
+				for _, want := range extensions {
+					if ext == want {
+						extMatched = true
+						break
+					}
+				}
+				if !extMatched {
+					return nil
+				}
+			}
+
+			targetName := info.Name()
+			if fullPathMatch {
+				targetName = filepath.ToSlash(path)
+			}
+			matched := pattern == "" || pattern == "*"
+			if !matched {
+				if m, _ := filepath.Match(pattern, targetName); m {
+					matched = true
+				} else if strings.Contains(strings.ToLower(targetName), strings.ToLower(pattern)) {
+					matched = true
+				}
+			}
+			if matched {
 				matches = append(matches, path)
 				if len(matches) >= 50 {
 					return errLimitReached
 				}
+			}
+			if info.IsDir() && maxDepth > 0 && depth >= maxDepth {
+				return filepath.SkipDir
 			}
 			return nil
 		})
@@ -707,4 +768,91 @@ func RegisterFSTools(r *Registry, defaultPolicy *policy.Policy) {
 		}
 		return sb.String(), nil
 	})
+}
+
+func executeWriteFile(defaultPolicy *policy.Policy, target, content string, overwrite, allowSecrets bool) (string, error) {
+	resolvedTarget, err := defaultPolicy.ResolvePath(target)
+	if err != nil {
+		return "", err
+	}
+	target = resolvedTarget
+
+	if _, err := os.Stat(target); err == nil && !overwrite {
+		return "", fmt.Errorf("file %s already exists, set Overwrite=true to overwrite", target)
+	}
+
+	if !allowSecrets && !secrets.Allowed() {
+		if findings := secrets.Scan(content); len(findings) > 0 {
+			return "", secrets.BlockError(findings)
+		}
+	}
+
+	// Journal: capture original content before write (supports mg undo)
+	var original string
+	if data, err := os.ReadFile(target); err == nil {
+		original = string(data)
+	}
+	if err := journal.Default().Record("write", target, original, content); err != nil {
+		// Journaling failure should not block the write
+	}
+
+	if err := atomicWriteFile(target, []byte(content), 0644); err != nil {
+		return "", err
+	}
+
+	preview.NotifyFileChanged(target)
+	return fmt.Sprintf("Successfully wrote %d bytes to %s", len(content), target), nil
+}
+
+func matchesAnyGlob(fullPath, baseDir, name string, globs []string) bool {
+	rel, err := filepath.Rel(baseDir, fullPath)
+	if err != nil {
+		rel = name
+	}
+	relSlash := filepath.ToSlash(rel)
+	fullSlash := filepath.ToSlash(fullPath)
+	for _, g := range globs {
+		g = strings.TrimSpace(g)
+		if g == "" {
+			continue
+		}
+		gSlash := filepath.ToSlash(g)
+		if ok, _ := filepath.Match(g, name); ok {
+			return true
+		}
+		if ok, _ := filepath.Match(gSlash, relSlash); ok {
+			return true
+		}
+		if ok, _ := filepath.Match(gSlash, fullSlash); ok {
+			return true
+		}
+		if strings.Contains(gSlash, "**") {
+			trimmed := strings.TrimPrefix(strings.TrimPrefix(gSlash, "**/"), "**")
+			if ok, _ := filepath.Match(trimmed, name); ok {
+				return true
+			}
+			if strings.HasSuffix(relSlash, strings.TrimPrefix(trimmed, "*")) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func normalizeExtensions(exts []string) []string {
+	if len(exts) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(exts))
+	for _, e := range exts {
+		e = strings.ToLower(strings.TrimSpace(e))
+		if e == "" {
+			continue
+		}
+		if !strings.HasPrefix(e, ".") {
+			e = "." + e
+		}
+		out = append(out, e)
+	}
+	return out
 }

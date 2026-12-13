@@ -52,7 +52,7 @@ func EnsureMagnitude(ctx context.Context, baseURL string) bool {
 
 	return ensureMagnitudeWithOptions(ctx, ensureMagnitudeOptions{
 		BaseURL:      target,
-		WaitTimeout:  15 * time.Second,
+		WaitTimeout:  30 * time.Second,
 		PollInterval: 300 * time.Millisecond,
 		FindBinary:   findMagnitudeBinary,
 		StartProcess: startMagnitudeDetached,
@@ -74,7 +74,7 @@ func ensureMagnitudeWithOptions(ctx context.Context, opts ensureMagnitudeOptions
 		return false
 	}
 
-	probeClient := &http.Client{Timeout: 450 * time.Millisecond}
+	probeClient := &http.Client{Timeout: 1500 * time.Millisecond}
 	// Fast path: already running and serving models.
 	ok, count := probeMagnitudeHealth(ctx, probeClient, baseURL)
 	if ok && count > 0 {

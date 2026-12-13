@@ -17,14 +17,22 @@ type ArtifactRenderer struct {
 }
 
 func NewArtifactRenderer() (*ArtifactRenderer, error) {
+	return NewArtifactRendererWithWidth(0)
+}
+
+// NewArtifactRendererWithWidth creates an ArtifactRenderer configured with an
+// explicit word-wrap width (falling back to terminal width or 80 when <= 0).
+func NewArtifactRendererWithWidth(width int) (*ArtifactRenderer, error) {
 	fd := int(os.Stdout.Fd())
 	isTTY := term.IsTerminal(fd)
 
-	width := 80
-	if isTTY {
-		w, _, err := term.GetSize(fd)
-		if err == nil && w > 0 {
-			width = w
+	if width <= 0 {
+		width = 80
+		if isTTY {
+			w, _, err := term.GetSize(fd)
+			if err == nil && w > 0 {
+				width = w
+			}
 		}
 	}
 

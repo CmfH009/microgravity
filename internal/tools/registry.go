@@ -5,11 +5,39 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/CmfH009/microgravity/internal/cache"
 	"github.com/CmfH009/microgravity/internal/mcp"
 	"github.com/CmfH009/microgravity/internal/policy"
 )
+
+var cacheableReadOnlyTools = map[string]bool{
+	"view_file":        true,
+	"read_file":        true,
+	"list_dir":         true,
+	"grep_search":      true,
+	"find_by_name":     true,
+	"search_web":       true,
+	"read_url_content": true,
+}
+
+var fsCacheTools = map[string]bool{
+	"view_file":    true,
+	"read_file":    true,
+	"list_dir":     true,
+	"grep_search":  true,
+	"find_by_name": true,
+}
+
+var fsMutatingTools = map[string]bool{
+	"write_to_file":              true,
+	"write_file":                 true,
+	"replace_file_content":       true,
+	"multi_replace_file_content": true,
+	"run_command":                true,
+	"run_terminal_command":       true,
+}
 
 type ToolHandler func(ctx context.Context, args map[string]interface{}) (string, error)
 
@@ -21,6 +49,7 @@ type Registry struct {
 	cache         *cache.TTLCache
 	pol           *policy.Policy
 	dryRun        bool
+	fsCacheEpoch  uint64
 }
 
 // SetCache attaches a TTL result cache to this registry. When set, Execute
@@ -125,10 +154,13 @@ func (r *Registry) Execute(ctx context.Context, name string, args map[string]int
 		}
 	}
 
-	// Check cache before executing the handler.
+	// Check cache before executing the handler (strictly restricted to read-only allowlist).
 	var cacheKey string
-	if rcache != nil {
+	if rcache != nil && cacheableReadOnlyTools[name] {
 		cacheKey = cache.ToolKey(name, args)
+		if fsCacheTools[name] {
+			cacheKey = fmt.Sprintf("%s:fs%d", cacheKey, atomic.LoadUint64(&r.fsCacheEpoch))
+		}
 		if val, ok := rcache.Get(cacheKey); ok {
 			return val, nil
 		}
@@ -137,7 +169,12 @@ func (r *Registry) Execute(ctx context.Context, name string, args map[string]int
 	// Execute without holding the lock to allow concurrent tool executions.
 	result, err := handler(ctx, args)
 
-	// Store successful results in cache.
+	// Invalidate file-read cache entries when a filesystem-mutating tool succeeds.
+	if err == nil && fsMutatingTools[name] {
+		atomic.AddUint64(&r.fsCacheEpoch, 1)
+	}
+
+	// Store successful results in cache for allowlisted read-only tools.
 	if rcache != nil && err == nil && cacheKey != "" {
 		rcache.Set(cacheKey, result)
 	}

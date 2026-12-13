@@ -47,6 +47,13 @@ func RegisterCmdTools(r *Registry, defaultPolicy *policy.Policy, taskMgr *tasks.
 		if cwd == "" {
 			cwd, _ = os.Getwd()
 		}
+		if defaultPolicy != nil {
+			checkedCwd, err := defaultPolicy.CheckWorkingDirectory(cwd)
+			if err != nil {
+				return "", err
+			}
+			cwd = checkedCwd
+		}
 
 		waitMs := 5000
 		if w, ok := args["WaitMsBeforeAsync"].(float64); ok && int(w) > 0 {

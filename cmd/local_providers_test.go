@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"github.com/CmfH009/microgravity/internal/router"
 	"bytes"
 	"context"
 	"net/http"
@@ -152,11 +153,13 @@ func TestBuildEngineSession_LocalAndOpenAIWiring(t *testing.T) {
 	t.Setenv("MG_OPENAI_BASE_URL", srv.URL+"/v1")
 
 	sess, cleanup, err := BuildEngineSession(context.Background(), SessionOptions{
+		RoutePolicy: router.RoutePolicy{
+			LocalFastModel:  "gemma4:e2b",
+			LocalHeavyModel: "qwen2.5-coder:7b",
+			OpenAIModel:     "qwen2.5-coder:7b",
+		},
 		SessionName:     "factory-local-test",
 		Cwd:             tmp,
-		LocalFastModel:  "gemma4:e2b",
-		LocalHeavyModel: "qwen2.5-coder:7b",
-		OpenAIModel:     "qwen2.5-coder:7b",
 	})
 	if err != nil {
 		t.Fatalf("BuildEngineSession failed: %v", err)
@@ -212,9 +215,11 @@ func TestCompleterAndSlashLocalAndTheme(t *testing.T) {
 	}
 
 	sess, err := engine.NewSession(engine.SessionConfig{
+		RoutePolicy: router.RoutePolicy{
+			LocalFastModel:  "gemma4:e2b",
+			LocalHeavyModel: "qwen2.5-coder:7b",
+		},
 		SessionName:     "slash-test",
-		LocalFastModel:  "gemma4:e2b",
-		LocalHeavyModel: "qwen2.5-coder:7b",
 		CoreMemory:      "<core_memory></core_memory>",
 	})
 	if err != nil {
@@ -296,23 +301,25 @@ func TestUnifiedRoutingResolution_NoTuiOrPrintDrift(t *testing.T) {
 
 	// 1. Local active model in hybrid mode must NOT overwrite CloudModelName and must route to ollama.
 	sess, cleanup, err := BuildEngineSession(context.Background(), SessionOptions{
+		RoutePolicy: router.RoutePolicy{
+			RoutingMode:    "hybrid",
+			ActiveModel:    "orbit-thinker:latest",
+			LocalModel: "gemma:2b",
+			CloudModel: "gemini-3.6-flash",
+		},
 		SessionName:    "tui-local-model-check",
 		Cwd:            tmp,
-		RoutingMode:    "hybrid",
-		ActiveModel:    "orbit-thinker:latest",
-		LocalModelName: "gemma:2b",
-		CloudModelName: "gemini-3.6-flash",
 	})
 	if err != nil {
 		t.Fatalf("BuildEngineSession failed: %v", err)
 	}
 	defer cleanup()
 
-	if sess.Config.CloudModelName != "gemini-3.6-flash" {
-		t.Fatalf("local ActiveModel polluted CloudModelName: got %q, want gemini-3.6-flash", sess.Config.CloudModelName)
+	if sess.Config.CloudModel != "gemini-3.6-flash" {
+		t.Fatalf("local ActiveModel polluted CloudModelName: got %q, want gemini-3.6-flash", sess.Config.CloudModel)
 	}
-	if sess.Config.LocalModelName != "orbit-thinker:latest" {
-		t.Fatalf("expected LocalModelName=orbit-thinker:latest, got %q", sess.Config.LocalModelName)
+	if sess.Config.LocalModel != "orbit-thinker:latest" {
+		t.Fatalf("expected LocalModelName=orbit-thinker:latest, got %q", sess.Config.LocalModel)
 	}
 	if sess.Config.ExplicitProvider != "ollama" {
 		t.Fatalf("expected ExplicitProvider=ollama for local ActiveModel in hybrid mode, got %q", sess.Config.ExplicitProvider)
@@ -320,10 +327,12 @@ func TestUnifiedRoutingResolution_NoTuiOrPrintDrift(t *testing.T) {
 
 	// 2. Explicit hybrid mode with default cloud model must NOT force ExplicitProvider="cloud".
 	sessHybrid, cleanupHybrid, err := BuildEngineSession(context.Background(), SessionOptions{
+		RoutePolicy: router.RoutePolicy{
+			RoutingMode:    "hybrid",
+			CloudModel: "gemini-3.6-flash",
+		},
 		SessionName:    "hybrid-default-check",
 		Cwd:            tmp,
-		RoutingMode:    "hybrid",
-		CloudModelName: "gemini-3.6-flash",
 	})
 	if err != nil {
 		t.Fatalf("BuildEngineSession hybrid failed: %v", err)
@@ -339,10 +348,12 @@ func TestUnifiedRoutingResolution_NoTuiOrPrintDrift(t *testing.T) {
 
 	// 3. Default session with no RoutingMode stays local-only and preserves CloudModelName.
 	sessLocal, cleanupLocal, err := BuildEngineSession(context.Background(), SessionOptions{
+		RoutePolicy: router.RoutePolicy{
+			ActiveModel:    "gemma4:e2b",
+			CloudModel: "gemini-3.6-flash",
+		},
 		SessionName:    "local-default-check",
 		Cwd:            tmp,
-		ActiveModel:    "gemma4:e2b",
-		CloudModelName: "gemini-3.6-flash",
 	})
 	if err != nil {
 		t.Fatalf("BuildEngineSession local-only failed: %v", err)
@@ -352,7 +363,7 @@ func TestUnifiedRoutingResolution_NoTuiOrPrintDrift(t *testing.T) {
 	if sessLocal.Config.RoutingMode != "local-only" {
 		t.Fatalf("expected default RoutingMode=local-only, got %q", sessLocal.Config.RoutingMode)
 	}
-	if sessLocal.Config.CloudModelName != "gemini-3.6-flash" {
-		t.Fatalf("local ActiveModel polluted CloudModelName: got %q", sessLocal.Config.CloudModelName)
+	if sessLocal.Config.CloudModel != "gemini-3.6-flash" {
+		t.Fatalf("local ActiveModel polluted CloudModelName: got %q", sessLocal.Config.CloudModel)
 	}
 }

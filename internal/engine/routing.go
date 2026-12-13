@@ -13,18 +13,18 @@ func (s *Session) SetRoutingMode(mode string) {
 	if s == nil {
 		return
 	}
-	norm := string(router.NormalizeRoutingMode(mode))
+	norm := router.NormalizeRoutingMode(mode)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.Config.RoutingMode = norm
-	if norm == string(router.ModeLocalOnly) && s.Config.ExplicitProvider == "cloud" {
+	if norm == router.ModeLocalOnly && s.Config.ExplicitProvider == "cloud" {
 		s.Config.ExplicitProvider = ""
 	}
 }
 
 func (s *Session) resolveSessionRoutingModeLocked() router.RoutingMode {
-	if strings.TrimSpace(s.Config.RoutingMode) != "" {
-		return router.NormalizeRoutingMode(s.Config.RoutingMode)
+	if strings.TrimSpace(string(s.Config.RoutingMode)) != "" {
+		return router.NormalizeRoutingMode(string(s.Config.RoutingMode))
 	}
 	if envMode, ok := router.RoutingModeFromEnv(); ok {
 		return envMode
@@ -43,30 +43,18 @@ func (s *Session) GetRoutingMode() router.RoutingMode {
 }
 
 func (s *Session) routePolicyLocked() router.RoutePolicy {
-	mode := s.resolveSessionRoutingModeLocked()
-	localModel := s.Config.LocalModelName
-	if localModel == "" {
-		localModel = router.DefaultLocalModel
+	p := s.Config.RoutePolicy
+	p.RoutingMode = s.resolveSessionRoutingModeLocked()
+	if p.LocalModel == "" {
+		p.LocalModel = router.DefaultLocalModel
 	}
-	cloudModel := s.Config.CloudModelName
-	if cloudModel == "" {
-		cloudModel = router.DefaultCloudModel
+	if p.CloudModel == "" {
+		p.CloudModel = router.DefaultCloudModel
 	}
-	activeModel := s.Config.ActiveModel
-	if activeModel == "" {
-		activeModel = cloudModel
+	if p.ActiveModel == "" {
+		p.ActiveModel = p.CloudModel
 	}
-	return router.RoutePolicy{
-		RoutingMode:      mode,
-		ExplicitProvider: s.Config.ExplicitProvider,
-		ActiveModel:      activeModel,
-		LocalModel:       localModel,
-		LocalFastModel:   s.Config.LocalFastModel,
-		LocalHeavyModel:  s.Config.LocalHeavyModel,
-		CloudModel:       cloudModel,
-		OpenAIBaseURL:    s.Config.OpenAIBaseURL,
-		OpenAIModel:      s.Config.OpenAIModel,
-	}
+	return p
 }
 
 // RoutePolicy returns a thread-safe snapshot of the session's active routing policy.
@@ -97,12 +85,12 @@ func (s *Session) SwitchLocalModel(m router.DiscoveredModel) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if router.NormalizeRoutingMode(s.Config.RoutingMode) == router.ModeCloudOnly {
-		s.Config.RoutingMode = string(router.ModeLocalOnly)
+	if router.NormalizeRoutingMode(string(s.Config.RoutingMode)) == router.ModeCloudOnly {
+		s.Config.RoutingMode = router.ModeLocalOnly
 	}
 
 	s.Config.ActiveModel = m.ID
-	s.Config.LocalModelName = m.ID
+	s.Config.LocalModel = m.ID
 	s.Config.LocalFastModel = m.ID
 	s.Config.LocalHeavyModel = m.ID
 

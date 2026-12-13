@@ -107,3 +107,12 @@ func TestRenderToolCallCard_TruncatesLongLinesAndFormatsDuration(t *testing.T) {
 		}
 	}
 }
+
+func TestRenderCollapsibleToolCardWidth(t *testing.T) {
+	card := RenderCollapsibleToolCardWidth("read_file", map[string]interface{}{"path": strings.Repeat("a/", 40) + "file.go"}, 25*time.Millisecond, true, strings.Repeat("z", 120), true, 48)
+	for _, line := range strings.Split(card, "\n") {
+		if len([]rune(line)) > 60 {
+			t.Errorf("expected width-constrained card line <= 60 runes, got %d: %s", len([]rune(line)), line)
+		}
+	}
+}

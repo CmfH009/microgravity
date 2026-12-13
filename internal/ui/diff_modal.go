@@ -306,6 +306,12 @@ func truncateLineRunes(s string, maxRunes int) string {
 // RenderDiffApprovalModal renders an inline approval modal with colorized unified diff
 // and action keybindings footer.
 func RenderDiffApprovalModal(toolName, filePath, oldContent, newContent string, width int) string {
+	return RenderDiffApprovalModalWindow(toolName, filePath, oldContent, newContent, width, 0, 0)
+}
+
+// RenderDiffApprovalModalWindow renders an inline approval modal with vertical
+// windowing/scrolling over unified diff lines.
+func RenderDiffApprovalModalWindow(toolName, filePath, oldContent, newContent string, width, height, scrollOffset int) string {
 	if width <= 0 {
 		width = 80
 	}
@@ -339,15 +345,33 @@ func RenderDiffApprovalModal(toolName, filePath, oldContent, newContent string, 
 	sb.WriteString(lipgloss.NewStyle().Foreground(RoleColor(RoleSeparator)).Render(strings.Repeat("─", max(20, innerWidth))) + "\n")
 
 	diffLines := ComputeUnifiedDiff(oldContent, newContent)
+	maxVisible := maxModalDiffLines
+	if height > 0 {
+		maxVisible = height - 9
+		if maxVisible < 6 {
+			maxVisible = 6
+		}
+	}
+
 	if len(diffLines) == 0 {
 		sb.WriteString(ctxStyle.Render("(no textual line changes)") + "\n")
 	} else {
-		displayLines := diffLines
-		truncatedCount := 0
-		if len(displayLines) > maxModalDiffLines {
-			truncatedCount = len(displayLines) - maxModalDiffLines
-			displayLines = displayLines[:maxModalDiffLines]
+		total := len(diffLines)
+		maxOff := total - maxVisible
+		if maxOff < 0 {
+			maxOff = 0
 		}
+		if scrollOffset < 0 {
+			scrollOffset = 0
+		}
+		if scrollOffset > maxOff {
+			scrollOffset = maxOff
+		}
+		end := scrollOffset + maxVisible
+		if end > total {
+			end = total
+		}
+		displayLines := diffLines[scrollOffset:end]
 		for _, dl := range displayLines {
 			switch dl.Type {
 			case DiffHunk:
@@ -360,13 +384,18 @@ func RenderDiffApprovalModal(toolName, filePath, oldContent, newContent string, 
 				sb.WriteString(ctxStyle.Render(truncateLineRunes(" "+dl.Text, innerWidth)) + "\n")
 			}
 		}
-		if truncatedCount > 0 {
-			sb.WriteString(ctxStyle.Render(fmt.Sprintf("... (%d more diff lines)", truncatedCount)) + "\n")
+		if total > maxVisible {
+			remaining := total - end
+			sb.WriteString(ctxStyle.Render(fmt.Sprintf("showing lines %d-%d of %d (%d more diff lines · ↑/↓ scroll)", scrollOffset+1, end, total, remaining)) + "\n")
 		}
 	}
 
 	sb.WriteString(lipgloss.NewStyle().Foreground(RoleColor(RoleSeparator)).Render(strings.Repeat("─", max(20, innerWidth))) + "\n")
-	sb.WriteString(footerStyle.Render("[a]pprove  [r]eject  [A]lways allow in session"))
+	footerText := "[a]pprove  [r]eject  [A]lways allow in session"
+	if len(diffLines) > maxVisible {
+		footerText += "  [↑/↓] scroll"
+	}
+	sb.WriteString(footerStyle.Render(truncateLineRunes(footerText, innerWidth)))
 
 	boxStyle := lipgloss.NewStyle().
 		Border(lipgloss.RoundedBorder()).

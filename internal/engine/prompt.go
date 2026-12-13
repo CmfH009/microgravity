@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/CmfH009/microgravity/internal/mcp"
+	"github.com/CmfH009/microgravity/internal/pruner"
+	"github.com/CmfH009/microgravity/internal/router"
 	"github.com/CmfH009/microgravity/internal/tools"
 )
 
@@ -35,6 +37,11 @@ func ResetLettaMemoryCache() {
 	lettaCompiledCacheMu.Lock()
 	lettaCompiledCache = ""
 	lettaCompiledCacheMu.Unlock()
+}
+
+// InvalidateLettaCache clears the cached compiled Letta core memory.
+func InvalidateLettaCache() {
+	ResetLettaMemoryCache()
 }
 
 func resolveLettaCoreMemory(configured string) string {
@@ -202,18 +209,90 @@ func (s *Session) BuildLocalSystemPrompt(selectedTools []mcp.Tool) string {
 }
 
 var coreLocalToolNames = map[string]int{
-	"get_current_time": 100,
-	"read_file":        95,
-	"list_dir":         90,
-	"write_file":       85,
-	"edit_file":        85,
-	"search_files":     80,
-	"grep_search":      80,
-	"run_command":      75,
-	"git_status":       70,
-	"git_diff":         70,
-	"search_web":       65,
-	"fetch_url":        60,
+	"get_current_time":     100,
+	"read_file":            95,
+	"view_file":            95,
+	"list_dir":             90,
+	"write_to_file":        85,
+	"replace_file_content": 85,
+	"find_by_name":         80,
+	"grep_search":          80,
+	"run_command":          75,
+	"search_web":           65,
+	"read_url_content":     60,
+}
+
+// ContextBreakdownInfo reports itemized token estimates for the active session context.
+type ContextBreakdownInfo struct {
+	SystemPrompt int `json:"system_prompt"`
+	Rules        int `json:"rules"`
+	Skills       int `json:"skills"`
+	ToolsAndMCP  int `json:"tools_and_mcp"`
+	Memory       int `json:"memory"`
+	Conversation int `json:"conversation"`
+	Total        int `json:"total"`
+	Limit        int `json:"limit"`
+}
+
+// ContextBreakdown returns itemized token estimates for the current session state.
+func (s *Session) ContextBreakdown() ContextBreakdownInfo {
+	if s == nil {
+		return ContextBreakdownInfo{}
+	}
+	coreMem := s.resolveCoreMemory()
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	var rulesStr string
+	if s.Config.LoadedRules != nil {
+		rulesStr = s.Config.LoadedRules.FormatForSystemPrompt()
+	}
+
+	var skillLines []string
+	for i, sk := range s.Config.LoadedSkills {
+		if sk.Type != "tool" {
+			skillLines = append(skillLines, fmt.Sprintf("- %s: %s", sk.Name, sk.Description))
+		}
+		if i >= 50 {
+			break
+		}
+	}
+	skillsStr := strings.Join(skillLines, "\n")
+
+	availableTools := s.getAvailableToolsLocked()
+	var toolLines []string
+	for _, t := range availableTools {
+		toolLines = append(toolLines, fmt.Sprintf("- %s: %s", t.Name, t.Description))
+	}
+	toolsStr := strings.Join(toolLines, "\n")
+
+	baseSys := fmt.Sprintf("Current System Date and Time: %s\nSystem: You are an autonomous AI agent.\n", time.Now().Format("Monday, January 2, 2006 15:04:05 MST"))
+	if s.Config.CavemanLevel != "" && s.Config.CavemanLevel != "off" {
+		baseSys += fmt.Sprintf("[CAVEMAN MODE ACTIVE - Level: %s]\n", s.Config.CavemanLevel)
+	}
+	if s.Config.Mode == "plan" {
+		baseSys += "[PLAN MODE ENFORCED]\n"
+	}
+
+	convoStr := s.Conversation.String()
+
+	budgetModel := s.Config.ActiveModel
+	if strings.EqualFold(string(s.Config.RoutingMode), string(router.ModeLocalOnly)) && s.Config.LocalModel != "" {
+		budgetModel = s.Config.LocalModel
+	}
+
+	info := ContextBreakdownInfo{
+		SystemPrompt: pruner.EstimateTokens(baseSys),
+		Rules:        pruner.EstimateTokens(rulesStr),
+		Skills:       pruner.EstimateTokens(skillsStr),
+		ToolsAndMCP:  pruner.EstimateTokens(toolsStr),
+		Memory:       pruner.EstimateTokens(coreMem),
+		Conversation: pruner.EstimateTokens(convoStr),
+		Limit:        pruner.MaxTokensForModel(budgetModel),
+	}
+	info.Total = info.SystemPrompt + info.Rules + info.Skills + info.ToolsAndMCP + info.Memory + info.Conversation
+	return info
 }
 
 // selectToolsForLocalTurn bounds the tool schema list sent to local OpenAI/Ollama endpoints

@@ -2,6 +2,10 @@ package engine_test
 
 import (
 	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,7 +15,9 @@ import (
 
 	"github.com/CmfH009/microgravity/internal/engine"
 	"github.com/CmfH009/microgravity/internal/events"
+	"github.com/CmfH009/microgravity/internal/hooks"
 	"github.com/CmfH009/microgravity/internal/mcp"
+	"github.com/CmfH009/microgravity/internal/router"
 	"github.com/CmfH009/microgravity/internal/rules"
 	"github.com/CmfH009/microgravity/internal/skills"
 	"github.com/CmfH009/microgravity/internal/tools"
@@ -263,6 +269,273 @@ func TestSession_AsyncEventsUnifiedRouting(t *testing.T) {
 	}
 	if received["scheduler_alerts"] != "timer expired: run health check" {
 		t.Errorf("unexpected scheduler payload: %q", received["scheduler_alerts"])
+	}
+}
+
+func TestSession_DefaultRoutingModeLocalOnly(t *testing.T) {
+	t.Setenv("MG_ROUTING_MODE", "")
+	s, err := engine.NewSession(engine.SessionConfig{SessionName: "routing-default-test"})
+	if err != nil {
+		t.Fatalf("NewSession failed: %v", err)
+	}
+	defer s.Close()
+
+	if s.Config.RoutingMode != "local-only" {
+		t.Fatalf("expected default RoutingMode 'local-only', got %q", s.Config.RoutingMode)
+	}
+}
+
+func TestSession_LoadSavedHistoryResetsOnEmpty(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("HOME", home)
+
+	s, err := engine.NewSession(engine.SessionConfig{SessionName: "empty-history-reset"})
+	if err != nil {
+		t.Fatalf("NewSession failed: %v", err)
+	}
+	defer s.Close()
+
+	s.AddMessage(engine.NewUserMessage("stale message"))
+	if s.Conversation.Len() == 0 || len(s.GetMessages()) == 0 {
+		t.Fatal("expected stale message before LoadSavedHistory")
+	}
+
+	if err := s.LoadSavedHistory(); err != nil {
+		t.Fatalf("LoadSavedHistory failed: %v", err)
+	}
+	if s.Conversation.Len() != 0 {
+		t.Errorf("expected Conversation to be reset when saved history is empty, got %q", s.Conversation.String())
+	}
+	if len(s.GetMessages()) != 0 {
+		t.Errorf("expected Messages to be nil/empty when saved history is empty, got %d", len(s.GetMessages()))
+	}
+}
+
+func TestSession_InvalidateLettaCache(t *testing.T) {
+	engine.InvalidateLettaCache()
+}
+
+func TestSession_ContextBreakdown(t *testing.T) {
+	reg := tools.NewRegistry()
+	reg.Register(mcp.Tool{Name: "read_file", Description: "Read a file from disk"}, nil)
+	s, err := engine.NewSession(engine.SessionConfig{
+		SessionName: "breakdown-test",
+		CoreMemory:  "<core_memory><human>Dev</human></core_memory>",
+		Registry:    reg,
+		LoadedRules: &rules.Rules{GlobalContent: "Always write tests."},
+		LoadedSkills: []*skills.Skill{
+			{Name: "tdd", Description: "Test driven development"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewSession failed: %v", err)
+	}
+	defer s.Close()
+
+	s.AddMessage(engine.NewUserMessage("Explain the architecture"))
+	bd := s.ContextBreakdown()
+	if bd.SystemPrompt <= 0 || bd.Rules <= 0 || bd.Skills <= 0 || bd.ToolsAndMCP <= 0 || bd.Memory <= 0 || bd.Conversation <= 0 || bd.Limit <= 0 {
+		t.Fatalf("expected all ContextBreakdown fields > 0, got %+v", bd)
+	}
+	wantTotal := bd.SystemPrompt + bd.Rules + bd.Skills + bd.ToolsAndMCP + bd.Memory + bd.Conversation
+	if bd.Total != wantTotal {
+		t.Fatalf("expected Total=%d, got %d", wantTotal, bd.Total)
+	}
+}
+
+func TestSession_CompactHistory(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("HOME", home)
+
+	fakeLocal := router.ProviderFunc(func(ctx context.Context, model, prompt string, images []string, tools []mcp.Tool, out io.Writer) (*router.GenerateResult, error) {
+		return &router.GenerateResult{Text: "Compacted summary of middle turns."}, nil
+	})
+	s, err := engine.NewSession(engine.SessionConfig{
+		RoutePolicy: router.RoutePolicy{
+			RoutingMode:    "local-only",
+			LocalModel: "gemma4:e2b",
+		},
+		SessionName:    "compact-test",
+		CoreMemory:     "<core_memory></core_memory>",
+		Providers:      router.Providers{Ollama: fakeLocal},
+	})
+	if err != nil {
+		t.Fatalf("NewSession failed: %v", err)
+	}
+	defer s.Close()
+
+	s.AddMessage(engine.NewUserMessage("Turn 0 root goal: build microgravity"))
+	s.AddMessage(engine.NewAssistantMessage(strings.Repeat("Detailed middle response A. ", 30)))
+	s.AddMessage(engine.NewUserMessage(strings.Repeat("Middle follow-up B. ", 30)))
+	s.AddMessage(engine.NewAssistantMessage(strings.Repeat("Detailed middle response C. ", 30)))
+	s.AddMessage(engine.NewUserMessage("Recent question"))
+	s.AddMessage(engine.NewAssistantMessage("Recent answer"))
+
+	before, after, err := s.CompactHistory(context.Background(), "decisions")
+	if err != nil {
+		t.Fatalf("CompactHistory failed: %v", err)
+	}
+	if after >= before {
+		t.Fatalf("expected afterTokens (%d) < beforeTokens (%d)", after, before)
+	}
+	msgs := s.GetMessages()
+	if len(msgs) != 4 {
+		t.Fatalf("expected 4 messages after compaction (Turn 0 + Summary + 2 recent), got %d", len(msgs))
+	}
+	if !strings.Contains(msgs[0].Content, "Turn 0 root goal") {
+		t.Errorf("expected Turn 0 preserved, got %q", msgs[0].Content)
+	}
+	if !strings.Contains(msgs[1].Content, "Compacted summary of middle turns.") {
+		t.Errorf("expected summary message, got %q", msgs[1].Content)
+	}
+}
+
+func TestSession_AskEphemeralDoesNotMutateHistory(t *testing.T) {
+	fakeLocal := router.ProviderFunc(func(ctx context.Context, model, prompt string, images []string, tools []mcp.Tool, out io.Writer) (*router.GenerateResult, error) {
+		return &router.GenerateResult{Text: "Ephemeral answer"}, nil
+	})
+	s, err := engine.NewSession(engine.SessionConfig{
+		RoutePolicy: router.RoutePolicy{
+			RoutingMode:    "local-only",
+			LocalModel: "gemma4:e2b",
+		},
+		SessionName:    "ephemeral-test",
+		CoreMemory:     "<core_memory></core_memory>",
+		Providers:      router.Providers{Ollama: fakeLocal},
+	})
+	if err != nil {
+		t.Fatalf("NewSession failed: %v", err)
+	}
+	defer s.Close()
+
+	s.AddMessage(engine.NewUserMessage("Existing turn"))
+	beforeConvo := s.Conversation.String()
+	beforeMsgs := len(s.GetMessages())
+
+	ans, err := s.AskEphemeral(context.Background(), "Quick side question?")
+	if err != nil {
+		t.Fatalf("AskEphemeral failed: %v", err)
+	}
+	if ans != "Ephemeral answer" {
+		t.Fatalf("expected 'Ephemeral answer', got %q", ans)
+	}
+	if s.Conversation.String() != beforeConvo || len(s.GetMessages()) != beforeMsgs {
+		t.Fatalf("expected AskEphemeral not to mutate session history")
+	}
+}
+
+func TestSession_HooksPreAndPostTurn(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("HOME", home)
+
+	var seenEvents []hooks.EventType
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(body), `"pre_turn"`) {
+			seenEvents = append(seenEvents, hooks.EventPreTurn)
+			_, _ = w.Write([]byte(`{"decision":"allow","additionalContext":"injected-turn-ctx"}`))
+			return
+		}
+		if strings.Contains(string(body), `"post_turn"`) {
+			seenEvents = append(seenEvents, hooks.EventPostTurn)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	hm := hooks.NewManager()
+	hm.RegisterHook(hooks.Hook{Event: hooks.EventPreTurn, URL: server.URL})
+	hm.RegisterHook(hooks.Hook{Event: hooks.EventPostTurn, URL: server.URL})
+
+	var seenPrompt string
+	fakeLocal := router.ProviderFunc(func(ctx context.Context, model, prompt string, images []string, tools []mcp.Tool, out io.Writer) (*router.GenerateResult, error) {
+		seenPrompt = prompt
+		return &router.GenerateResult{Text: "done"}, nil
+	})
+
+	s, err := engine.NewSession(engine.SessionConfig{
+		RoutePolicy: router.RoutePolicy{
+			RoutingMode:    "local-only",
+			LocalModel: "gemma4:e2b",
+		},
+		SessionName:    "hooks-turn-test",
+		CoreMemory:     "<core_memory></core_memory>",
+		HooksManager:   hm,
+		Providers:      router.Providers{Ollama: fakeLocal},
+	})
+	if err != nil {
+		t.Fatalf("NewSession failed: %v", err)
+	}
+	defer s.Close()
+
+	resp, err := s.ExecuteTurn(context.Background(), "hello", nil, io.Discard)
+	if err != nil || resp != "done" {
+		t.Fatalf("ExecuteTurn failed: resp=%q err=%v", resp, err)
+	}
+	if !strings.Contains(seenPrompt, "injected-turn-ctx") {
+		t.Errorf("expected pre_turn additionalContext in prompt")
+	}
+	if len(seenEvents) != 2 || seenEvents[0] != hooks.EventPreTurn || seenEvents[1] != hooks.EventPostTurn {
+		t.Errorf("expected pre_turn and post_turn hooks, got %v", seenEvents)
+	}
+}
+
+func TestSession_PinLocalToolsMonotonic(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("HOME", home)
+
+	reg := tools.NewRegistry()
+	for i := 0; i < 15; i++ {
+		name := fmt.Sprintf("custom_tool_%02d", i)
+		reg.Register(mcp.Tool{Name: name, Description: "Custom tool"}, nil)
+	}
+	reg.Register(mcp.Tool{Name: "get_current_time", Description: "Get current time"}, nil)
+
+	var turnToolLists [][]string
+	fakeLocal := router.ProviderFunc(func(ctx context.Context, model, prompt string, images []string, tls []mcp.Tool, out io.Writer) (*router.GenerateResult, error) {
+		names := make([]string, len(tls))
+		for i, tl := range tls {
+			names[i] = tl.Name
+		}
+		turnToolLists = append(turnToolLists, names)
+		return &router.GenerateResult{Text: "ok"}, nil
+	})
+
+	s, err := engine.NewSession(engine.SessionConfig{
+		RoutePolicy: router.RoutePolicy{
+			RoutingMode:    "local-only",
+			LocalModel: "gemma4:e2b",
+		},
+		SessionName:    "pin-tools-test",
+		CoreMemory:     "<core_memory></core_memory>",
+		Registry:       reg,
+		Providers:      router.Providers{Ollama: fakeLocal},
+	})
+	if err != nil {
+		t.Fatalf("NewSession failed: %v", err)
+	}
+	defer s.Close()
+
+	if _, err := s.ExecuteTurn(context.Background(), "check custom_tool_12", nil, io.Discard); err != nil {
+		t.Fatalf("turn 1 failed: %v", err)
+	}
+	if _, err := s.ExecuteTurn(context.Background(), "check custom_tool_14", nil, io.Discard); err != nil {
+		t.Fatalf("turn 2 failed: %v", err)
+	}
+	if len(turnToolLists) != 2 {
+		t.Fatalf("expected 2 tool lists, got %d", len(turnToolLists))
+	}
+	if len(turnToolLists[1]) < len(turnToolLists[0]) {
+		t.Fatalf("expected monotonic tool list growth, turn1=%d turn2=%d", len(turnToolLists[0]), len(turnToolLists[1]))
+	}
+	for i, name := range turnToolLists[0] {
+		if turnToolLists[1][i] != name {
+			t.Fatalf("expected prefix stability at index %d: %q != %q", i, turnToolLists[1][i], name)
+		}
 	}
 }
 

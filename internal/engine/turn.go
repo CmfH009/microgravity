@@ -12,6 +12,7 @@ import (
 	"github.com/CmfH009/microgravity/internal/cmdparse"
 	ctxPkg "github.com/CmfH009/microgravity/internal/context"
 	"github.com/CmfH009/microgravity/internal/executor"
+	"github.com/CmfH009/microgravity/internal/hooks"
 	"github.com/CmfH009/microgravity/internal/memory"
 	"github.com/CmfH009/microgravity/internal/plan"
 	"github.com/CmfH009/microgravity/internal/pruner"
@@ -116,6 +117,7 @@ func (s *Session) ExecuteTurn(ctx context.Context, userInput string, turnImages 
 	cwd := s.Config.Cwd
 	maxTurns := s.Config.MaxTurns
 	exec := s.Config.Executor
+	hooksMgr := s.Config.HooksManager
 	memStore := s.Config.MemoryStore
 	routerInst := s.Router
 	verifierInst := s.Verifier
@@ -154,6 +156,19 @@ func (s *Session) ExecuteTurn(ctx context.Context, userInput string, turnImages 
 	cleanInput, injectedContext, _ := ctxPkg.ProcessFileReferences(cleanInput)
 	turnPromptText := memoryPrefix + cleanInput + injectedContext
 
+	if hooksMgr != nil {
+		hookRes, hookErr := hooksMgr.ExecuteWithResult(ctx, hooks.Payload{
+			Event:  hooks.EventPreTurn,
+			Prompt: rawUserInput,
+		})
+		if hookErr != nil {
+			return "", fmt.Errorf("blocked by pre_turn hook: %w", hookErr)
+		}
+		if hookRes.AdditionalContext != "" {
+			turnPromptText += "\n[Hook Context]: " + hookRes.AdditionalContext
+		}
+	}
+
 	s.mu.Lock()
 	s.Conversation.WriteString("\nUser: " + turnPromptText + "\nAgent: ")
 	s.Messages = append(s.Messages, NewUserMessage(turnPromptText, turnImages...))
@@ -191,7 +206,7 @@ func (s *Session) ExecuteTurn(ctx context.Context, userInput string, turnImages 
 		availableTools := s.GetAvailableTools()
 		var sysPrompt string
 		if isLocalTurn {
-			availableTools = selectToolsForLocalTurn(rawUserInput, availableTools)
+			availableTools = s.pinLocalTools(rawUserInput, availableTools)
 			sysPrompt = s.BuildLocalSystemPrompt(availableTools)
 		} else {
 			sysPrompt = s.BuildSystemPrompt()
@@ -516,6 +531,15 @@ func (s *Session) ExecuteTurn(ctx context.Context, userInput string, turnImages 
 			}
 		}
 		_ = memStore.StoreTurn(sessionName, rawUserInput, lastResp)
+	}
+
+	if hooksMgr != nil {
+		_, _ = hooksMgr.ExecuteWithResult(ctx, hooks.Payload{
+			Event:     hooks.EventPostTurn,
+			TurnIndex: turnCounter,
+			Prompt:    rawUserInput,
+			Result:    finalResponse,
+		})
 	}
 
 	return finalResponse, nil

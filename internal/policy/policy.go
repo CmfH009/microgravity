@@ -5,16 +5,20 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	stdpath "path"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 )
 
 // Policy controls filesystem and host-command access for agent tools.
 type Policy struct {
+	mu                sync.RWMutex
 	roots             []string
 	allowHostCommands bool
 	sandboxEnabled    bool
+	readOnly          bool
 
 	// Fine-grained tool-level rules.
 	denyTools      map[string]bool
@@ -83,6 +87,27 @@ func (p *Policy) CheckTool(toolName string) error {
 	return nil
 }
 
+// SetReadOnly enables or disables read-only plan mode on the policy.
+func (p *Policy) SetReadOnly(ro bool) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.readOnly = ro
+	p.mu.Unlock()
+}
+
+// IsReadOnly reports whether read-only plan mode is enabled.
+func (p *Policy) IsReadOnly() bool {
+	if p == nil {
+		return false
+	}
+	p.mu.RLock()
+	ro := p.readOnly
+	p.mu.RUnlock()
+	return ro
+}
+
 // CheckPathDenied returns an error if the path matches a deny pattern.
 func (p *Policy) CheckPathDenied(path string) error {
 	if p == nil || len(p.denyPathPatterns) == 0 {
@@ -93,35 +118,57 @@ func (p *Policy) CheckPathDenied(path string) error {
 	if runtime.GOOS == "windows" {
 		normPathFold = strings.ToLower(normPath)
 	}
+	baseFold := stdpath.Base(normPathFold)
+	segments := strings.Split(normPathFold, "/")
+
 	for _, pat := range p.denyPathPatterns {
 		normPat := filepath.ToSlash(pat)
 		normPatFold := normPat
 		if runtime.GOOS == "windows" {
 			normPatFold = strings.ToLower(normPat)
 		}
-		// Simple glob-like match: strip '*' wildcards and check substring.
-		// This matches patterns like "*/secrets/*" against any path containing "secrets",
-		// or "/etc/*" against any path under /etc.
-		simple := strings.ReplaceAll(normPatFold, "*", "")
-		if simple != "" && strings.Contains(normPathFold, simple) {
+
+		// Exact full-path glob match.
+		if matched, _ := stdpath.Match(normPatFold, normPathFold); matched {
 			return fmt.Errorf("path %q matches denied pattern %q", path, pat)
 		}
-		// Match directory itself when pattern ends with "/*" (e.g. "*/secrets/*" matches ".../secrets").
+
+		if !strings.Contains(normPatFold, "/") {
+			// Pattern has no directory separator (e.g. "*.env", ".env", "id_rsa"):
+			// match against the basename or any individual path segment, never raw substrings.
+			if matched, _ := stdpath.Match(normPatFold, baseFold); matched {
+				return fmt.Errorf("path %q matches denied pattern %q", path, pat)
+			}
+			for _, seg := range segments {
+				if seg == "" {
+					continue
+				}
+				if matched, _ := stdpath.Match(normPatFold, seg); matched {
+					return fmt.Errorf("path %q matches denied pattern %q", path, pat)
+				}
+			}
+			continue
+		}
+
+		// Pattern includes directory separators (e.g. "*/secrets/*", "/etc/*").
 		if strings.HasSuffix(normPatFold, "/*") {
 			dirPart := strings.TrimSuffix(strings.ReplaceAll(strings.TrimSuffix(normPatFold, "/*"), "*", ""), "/")
 			if dirPart != "" && (strings.HasSuffix(normPathFold, dirPart) || strings.Contains(normPathFold, dirPart+"/")) {
 				return fmt.Errorf("path %q matches denied pattern %q", path, pat)
 			}
 		}
-		// Also try exact glob match.
-		if matched, _ := filepath.Match(normPatFold, normPathFold); matched {
-			return fmt.Errorf("path %q matches denied pattern %q", path, pat)
-		}
-		// Match base filename for patterns without directory separators (e.g. "*.env").
-		if !strings.Contains(normPatFold, "/") {
-			if matched, _ := filepath.Match(normPatFold, filepath.Base(normPathFold)); matched {
-				return fmt.Errorf("path %q matches denied pattern %q", path, pat)
+		if strings.HasPrefix(normPatFold, "*/") {
+			subPat := strings.TrimPrefix(normPatFold, "*/")
+			for i := range segments {
+				suffix := strings.Join(segments[i:], "/")
+				if matched, _ := stdpath.Match(subPat, suffix); matched {
+					return fmt.Errorf("path %q matches denied pattern %q", path, pat)
+				}
 			}
+		}
+		simple := strings.ReplaceAll(normPatFold, "*", "")
+		if simple != "" && simple != "/" && strings.Contains(normPathFold, simple) {
+			return fmt.Errorf("path %q matches denied pattern %q", path, pat)
 		}
 	}
 	return nil

@@ -10,8 +10,10 @@ import (
 	"time"
 
 	"github.com/CmfH009/microgravity/internal/cmdparse"
+	"github.com/CmfH009/microgravity/internal/hooks"
 	"github.com/CmfH009/microgravity/internal/mcp"
 	"github.com/CmfH009/microgravity/internal/plan"
+	"github.com/CmfH009/microgravity/internal/policy"
 	"github.com/CmfH009/microgravity/internal/tools"
 	"github.com/CmfH009/microgravity/internal/ui"
 )
@@ -24,6 +26,8 @@ type ToolExecutionResult struct {
 	Duration  time.Duration
 }
 
+type ApprovalFunc func(toolName, filePath, oldContent, newContent string) (approved bool, alwaysAllow bool, err error)
+
 type Executor struct {
 	mu             sync.RWMutex
 	Registry       *tools.Registry
@@ -31,6 +35,11 @@ type Executor struct {
 	maxParallel    int
 	suppressStdout bool
 	onToolEvent    func(ToolExecutionResult)
+	policy         *policy.Policy
+	readOnly       bool
+	autoApprove    bool
+	approvalFn     ApprovalFunc
+	hooksMgr       *hooks.Manager
 }
 
 func New(registry *tools.Registry, mcpRouter map[string]*mcp.Client) *Executor {
@@ -63,6 +72,79 @@ func (e *Executor) SetOnToolEvent(fn func(ToolExecutionResult)) {
 	}
 	e.mu.Lock()
 	e.onToolEvent = fn
+	e.mu.Unlock()
+}
+
+// SetPolicy attaches an execution policy to the executor.
+func (e *Executor) SetPolicy(p *policy.Policy) {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	e.policy = p
+	e.mu.Unlock()
+}
+
+// SetReadOnly enables or disables read-only plan mode enforcement on the executor.
+func (e *Executor) SetReadOnly(ro bool) {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	e.readOnly = ro
+	e.mu.Unlock()
+}
+
+// IsReadOnly reports whether read-only plan mode is active on the executor or its policy.
+func (e *Executor) IsReadOnly() bool {
+	if e == nil {
+		return false
+	}
+	e.mu.RLock()
+	ro := e.readOnly
+	pol := e.policy
+	e.mu.RUnlock()
+	return ro || (pol != nil && pol.IsReadOnly())
+}
+
+// SetAutoApprove controls whether file-mutating tools skip interactive diff approval.
+func (e *Executor) SetAutoApprove(auto bool) {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	e.autoApprove = auto
+	e.mu.Unlock()
+}
+
+// AutoApprove reports whether file-mutating tools are auto-approved.
+func (e *Executor) AutoApprove() bool {
+	if e == nil {
+		return false
+	}
+	e.mu.RLock()
+	auto := e.autoApprove
+	e.mu.RUnlock()
+	return auto
+}
+
+// SetApprovalFunc registers a callback invoked before file-mutating tools execute when AutoApprove is false.
+func (e *Executor) SetApprovalFunc(fn func(toolName, filePath, oldContent, newContent string) (approved bool, alwaysAllow bool, err error)) {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	e.approvalFn = fn
+	e.mu.Unlock()
+}
+
+// SetHooksManager attaches a lifecycle hooks manager to the executor.
+func (e *Executor) SetHooksManager(m *hooks.Manager) {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	e.hooksMgr = m
 	e.mu.Unlock()
 }
 
@@ -111,10 +193,107 @@ func (e *Executor) MaxParallel() int {
 	return e.maxParallel
 }
 
+// isMutatingTool returns true for tools that modify files, execute commands, or alter persistent state.
+func isMutatingTool(toolName string) bool {
+	switch strings.ToLower(strings.TrimSpace(toolName)) {
+	case "write_to_file", "write_file", "replace_file_content", "edit_file", "multi_replace_file_content",
+		"run_command", "run_terminal_command", "manage_task",
+		"browser_interact", "browser_execute_plan", "generate_image",
+		"letta_memory_core", "letta_memory_episodic", "letta_memory_archival":
+		return true
+	default:
+		return false
+	}
+}
+
+func isFileMutatingTool(toolName string) bool {
+	switch strings.ToLower(strings.TrimSpace(toolName)) {
+	case "write_to_file", "write_file", "replace_file_content", "edit_file", "multi_replace_file_content":
+		return true
+	default:
+		return false
+	}
+}
+
+func extractFileDiffPreview(toolName string, args map[string]interface{}) (filePath, oldContent, newContent string) {
+	for _, k := range []string{"TargetFile", "path", "file", "file_path", "filePath", "target_file", "filename"} {
+		if v, ok := args[k].(string); ok && v != "" {
+			filePath = v
+			break
+		}
+	}
+	if filePath != "" {
+		if data, err := os.ReadFile(filePath); err == nil {
+			oldContent = string(data)
+		}
+	}
+	switch strings.ToLower(strings.TrimSpace(toolName)) {
+	case "write_to_file", "write_file":
+		for _, k := range []string{"CodeContent", "content", "code"} {
+			if v, ok := args[k].(string); ok {
+				newContent = v
+				break
+			}
+		}
+	case "replace_file_content", "edit_file":
+		target, _ := args["TargetContent"].(string)
+		repl, _ := args["ReplacementContent"].(string)
+		if target == "" {
+			target, _ = args["old_content"].(string)
+		}
+		if repl == "" {
+			repl, _ = args["new_content"].(string)
+		}
+		if oldContent != "" && target != "" && strings.Contains(oldContent, target) {
+			newContent = strings.Replace(oldContent, target, repl, 1)
+		} else {
+			if oldContent == "" {
+				oldContent = target
+			}
+			newContent = repl
+		}
+	}
+	return filePath, oldContent, newContent
+}
+
 // ExecuteTool executes a native or MCP tool, measures duration, and returns the raw output.
 func (e *Executor) ExecuteTool(ctx context.Context, toolName string, args map[string]interface{}) (output string, success bool, duration time.Duration) {
 	startTime := time.Now()
 	success = true
+
+	if e.IsReadOnly() && isMutatingTool(toolName) {
+		return fmt.Sprintf("Error: tool %q is blocked in read-only plan mode.", toolName), false, time.Since(startTime)
+	}
+
+	e.mu.RLock()
+	hooksMgr := e.hooksMgr
+	approvalFn := e.approvalFn
+	autoApprove := e.autoApprove
+	e.mu.RUnlock()
+
+	if hooksMgr != nil {
+		if _, err := hooksMgr.ExecuteWithResult(ctx, hooks.Payload{
+			Event:    hooks.EventPreToolCall,
+			ToolName: toolName,
+			ToolArgs: args,
+		}); err != nil {
+			return fmt.Sprintf("Blocked by pre_tool_call hook: %v", err), false, time.Since(startTime)
+		}
+	}
+
+	if approvalFn != nil && !autoApprove && isFileMutatingTool(toolName) {
+		filePath, oldContent, newContent := extractFileDiffPreview(toolName, args)
+		approved, alwaysAllow, err := approvalFn(toolName, filePath, oldContent, newContent)
+		if err != nil {
+			return fmt.Sprintf("Error during diff approval for %s: %v", toolName, err), false, time.Since(startTime)
+		}
+		if !approved {
+			return fmt.Sprintf("Tool %s cancelled by user.", toolName), false, time.Since(startTime)
+		}
+		if alwaysAllow {
+			e.SetAutoApprove(true)
+		}
+	}
 
 	if e.Registry.IsNative(toolName) {
 		out, err := e.Registry.Execute(ctx, toolName, args)
@@ -137,6 +316,25 @@ func (e *Executor) ExecuteTool(ctx context.Context, toolName string, args map[st
 	} else {
 		output = fmt.Sprintf("Error: Unknown tool %s and no native/MCP provider found.", toolName)
 		success = false
+	}
+
+	if hooksMgr != nil {
+		errStr := ""
+		if !success {
+			errStr = output
+		}
+		if res, err := hooksMgr.ExecuteWithResult(ctx, hooks.Payload{
+			Event:    hooks.EventPostToolCall,
+			ToolName: toolName,
+			ToolArgs: args,
+			Result:   output,
+			Error:    errStr,
+		}); err == nil && res.AdditionalContext != "" {
+			if output != "" && !strings.HasSuffix(output, "\n") {
+				output += "\n"
+			}
+			output += "[Hook Context]: " + res.AdditionalContext
+		}
 	}
 
 	duration = time.Since(startTime)
@@ -249,9 +447,6 @@ func (e *Executor) executeToolCallsParallel(ctx context.Context, calls []cmdpars
 			}
 			renderMu.Unlock()
 
-			if !success {
-				allSuccess = false
-			}
 			results[idx] = toolResult{index: idx, tool: c.ToolCall, output: output, success: success}
 		}(i, call)
 	}
