@@ -22,7 +22,7 @@ func TestWriteFileEnforcesSecretScan(t *testing.T) {
 	target := filepath.Join(dir, "secret.env")
 	_, err := reg.Execute(context.Background(), "write_file", map[string]interface{}{
 		"path":    target,
-		"content": "OPENAI_API_KEY=sk-proj-1234567890abcdef1234567890abcdef1234567890abcdef",
+		"content": "OPENAI_API_KEY=" + "sk-proj-" + strings.Repeat("1234567890abcdef", 3),
 	})
 	if err == nil {
 		t.Fatalf("expected write_file to block secret content")

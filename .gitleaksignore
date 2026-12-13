@@ -10,3 +10,4 @@ internal/secrets/secrets_test.go:aws-access-token:88
 internal/tools/secrets_guard_test.go:aws-access-token:44
 internal/tools/secrets_guard_test.go:aws-access-token:60
 internal/preview/server_test.go:generic-api-key:98
+b2561bf9191dc926dcc346498cd32c86510db332:internal/tools/hardening_fixes_test.go:generic-api-key:25
